@@ -28,9 +28,9 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    let (ml, mt, mr, mb) = (crate::barmon::left(), crate::barmon::top(), crate::barmon::left() + crate::barmon::width(), crate::barmon::top() + crate::barmon::height());
+    let [ml, mt, mr, mb] = crate::barmon::rect();
     let now = now_ms();
-    let on_main = pt.x >= ml && pt.x <= mr && pt.y >= mt && pt.y <= mb;
+    let on_main = on_primary(pt.x - ml, pt.y - mt, mr - ml, mb - mt);
     let edge = sc(2).max(1);
     // hidden: the last rows/cols of the active screen edge; shown: anywhere over the bar/dock's strip
     let over = (on_main && if vert() {
@@ -44,10 +44,11 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     } else {
         pt.y >= mb - edge || (pt.y >= mb - bar_h() - dock_gap() && BAR_P.get() > 0.0)
     }) || shelf::under(pt);
-    if over || fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE {
-        DESK_T.set(now); // (previews close by themselves once the pointer has left them)
+    let mut keep = primary_keep_open(pt, over);
+    if DESK_HIDE.load(Relaxed) {
+        keep.tray_menu_open = false; // unrelated #32768 menu cannot summon a hidden/hiding bar
     }
-    let desk = now.saturating_sub(DESK_T.get()) >= delay;
+    let desk = !bar_revealed() && step_primary_autohide(false, true, keep, now, delay);
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
         bar_step(hwnd); // the first step now, not a timer tick later

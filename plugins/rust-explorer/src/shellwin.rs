@@ -9,7 +9,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     ffi::c_void,
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, mpsc},
     time::Duration,
@@ -28,7 +28,7 @@ const WM_WAKE: u32 = WM_APP + 1;
 enum Cmd {
     Register(isize),
     RegisterResident(Vec<PathBuf>),
-    Navigated(PathBuf),
+    Navigated(isize, PathBuf),
     Revoke(mpsc::SyncSender<()>),
 }
 
@@ -48,12 +48,13 @@ static DIR: Mutex<String> = Mutex::new(String::new());
 
 /// Coalesces consecutive `Navigated` commands so rapid directory hops only parse and publish the latest folder.
 fn push_cmd(queue: &mut VecDeque<Cmd>, cmd: Cmd) {
-    if let Cmd::Navigated(dir) = cmd {
-        if let Some(Cmd::Navigated(prev)) = queue.back_mut() {
-            *prev = dir;
+    if let Cmd::Navigated(hwnd, dir) = cmd {
+        if let Some(Cmd::Navigated(prev_hwnd, prev_dir)) = queue.back_mut() {
+            *prev_hwnd = hwnd;
+            *prev_dir = dir;
             return;
         }
-        queue.push_back(Cmd::Navigated(dir));
+        queue.push_back(Cmd::Navigated(hwnd, dir));
         return;
     }
     queue.push_back(cmd);
@@ -93,7 +94,7 @@ fn worker() -> Option<&'static Worker> {
                         match cmd {
                             Cmd::Register(hwnd) => register_on_sta(hwnd),
                             Cmd::RegisterResident(dirs) => register_resident_on_sta(&dirs),
-                            Cmd::Navigated(dir) => navigated_on_sta(&dir),
+                            Cmd::Navigated(hwnd, dir) => navigated_on_sta(hwnd, &dir),
                             Cmd::Revoke(done) => {
                                 revoke_on_sta();
                                 let _ = done.send(());
@@ -172,7 +173,7 @@ fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
     }
 }
 
-fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
+pub(super) fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
     unsafe {
         let location = pidl_variant(dir, desktop_pidl).ok_or(E_INVALIDARG)?;
         let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
@@ -208,7 +209,8 @@ fn register_resident_on_sta(dirs: &[PathBuf]) {
     }
 }
 
-fn navigated_on_sta(dir: &Path) {
+fn navigated_on_sta(hwnd: isize, dir: &Path) {
+    if !crate::desk() && hwnd != 0 && REG.with_borrow(|rs| rs.is_empty()) { return register_on_sta(hwnd); } // its first folder
     REG.with_borrow(|rs| {
         for r in rs.iter().filter(|r| r.live) {
             if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
@@ -226,6 +228,7 @@ fn revoke_on_sta() {
 }
 
 /// Registers the window on the dedicated shell STA worker so COM/PIDL disk calls never stall the UI thread.
+#[allow(dead_code)]
 pub fn register(hwnd: isize) {
     let _ = send_cmd(Cmd::Register(hwnd));
 }
@@ -236,12 +239,13 @@ pub fn register_resident(dirs: &[PathBuf]) {
 }
 
 /// The window now shows `dir`: queues PIDL parsing and `IShellWindows::OnNavigate` off the UI thread.
-pub fn navigated(dir: &Path) {
+pub fn navigated(hwnd: isize, dir: &Path) {
     *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
-    let _ = send_cmd(Cmd::Navigated(dir.to_path_buf()));
+    let _ = send_cmd(Cmd::Navigated(hwnd, dir.to_path_buf()));
 }
 
 pub fn revoke() {
+    revoke_on_sta(); // also revokes any entries registered directly on the calling thread (e.g. startup::wait_select)
     let Some(w) = WORKER.get().and_then(|o| o.as_ref()) else { return };
     let (tx, rx) = mpsc::sync_channel(1);
     {
@@ -330,12 +334,8 @@ impl IShellView_Impl for View_Impl {
     fn SaveViewState(&self) -> Result<()> { Ok(()) }
     fn SelectItem(&self, pidl: *const ITEMIDLIST, _flags: u32) -> Result<()> {
         let path = item_path(pidl, &cur(&self.dir)).ok_or(E_FAIL)?;
-        if self.resident {
-            let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
-            std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| E_FAIL)?;
-        } else {
-            crate::wm::SHELL_SELECT.post(self.hwnd, path).map_err(|_| E_FAIL)?;
-        }
+        if self.resident { crate::startup::on_resident_select(&path, &cur(&self.dir))?; }
+        else { crate::wm::SHELL_SELECT.post(self.hwnd, path).map_err(|_| E_FAIL)?; }
         Ok(())
     }
     fn GetItemObject(&self, _: &_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()> { nope() }
@@ -460,11 +460,11 @@ mod tests {
     fn consecutive_navigated_commands_coalesce_to_latest() {
         let mut q = VecDeque::new();
         push_cmd(&mut q, Cmd::Register(1));
-        push_cmd(&mut q, Cmd::Navigated(PathBuf::from(r"H:\1")));
-        push_cmd(&mut q, Cmd::Navigated(PathBuf::from(r"H:\2")));
-        push_cmd(&mut q, Cmd::Navigated(PathBuf::from(r"H:\3")));
+        push_cmd(&mut q, Cmd::Navigated(1, PathBuf::from(r"H:\1")));
+        push_cmd(&mut q, Cmd::Navigated(1, PathBuf::from(r"H:\2")));
+        push_cmd(&mut q, Cmd::Navigated(1, PathBuf::from(r"H:\3")));
         assert_eq!(q.len(), 2);
         assert!(matches!(q.front(), Some(Cmd::Register(1))));
-        assert!(matches!(q.back(), Some(Cmd::Navigated(p)) if p == &PathBuf::from(r"H:\3")));
+        assert!(matches!(q.back(), Some(Cmd::Navigated(1, p)) if p == &PathBuf::from(r"H:\3")));
     }
 }
