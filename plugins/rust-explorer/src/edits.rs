@@ -27,6 +27,7 @@ pub(super) fn search_focus() {
     let edit = ST.with_borrow(|st| st.edit);
     ui::set_asking(true);
     unsafe {
+        ShowWindow(edit, SW_SHOW);
         SetWindowTextW(edit, w("").as_ptr());
         SetFocus(edit);
     }

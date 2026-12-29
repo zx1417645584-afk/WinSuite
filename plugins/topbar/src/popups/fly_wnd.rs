@@ -8,6 +8,10 @@ thread_local! {
     static FLY_RPRESS: Cell<Option<((HWND, u32, u32, u32), u32)>> = const { Cell::new(None) };
 }
 
+pub(super) fn clear_rpress() {
+    FLY_RPRESS.take();
+}
+
 pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) && IsWindowVisible(hwnd) != 0 {
         fly_refresh();
@@ -90,7 +94,7 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => { FLY_RPRESS.take(); cancel_fly_press(hwnd); 0 }
+        WM_CAPTURECHANGED | WM_CANCELMODE => { cancel_fly_press(hwnd); 0 }
         WM_LBUTTONUP => {
             if let Some(press) = FLY_PRESS.take() { release_fly_press(hwnd, lp, press); }
             0

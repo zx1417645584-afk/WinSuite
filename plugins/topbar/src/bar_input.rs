@@ -221,7 +221,12 @@ pub(super) unsafe fn on_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { TRAY_RPRESS.take(); TRAY_DRAG.take(); if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            TRAY_RPRESS.take();
+            TRAY_DRAG.take();
+            if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); }
+            if msg == WM_CANCELMODE && GetCapture() == hwnd { ReleaseCapture(); }
+        }
         _ => {}
     }
 }

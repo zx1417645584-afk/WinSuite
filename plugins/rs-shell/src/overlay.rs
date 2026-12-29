@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetShellWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetShellWindow, HWND_MESSAGE};
 use winrust_common::reg;
 
 /// `rs-shell --overlay`: runs next to explorer.exe, which stays the real shell (Win+D / Win+E / wallpaper / Run keys are
@@ -100,7 +100,11 @@ pub(crate) fn overlay() {
     let _ = wp.join(); // the BMP conversion (only on a fresh install or a new wallpaper) finishes before the desktop paints it
     let desktop = find_explorer_exe().unwrap_or_else(|| dir().join("rust-explorer.exe"));
     let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
+    let intercept_up = || unsafe { !FindWindowExW(HWND_MESSAGE, std::ptr::null_mut(), wide("RxClassicIntercept").as_ptr(), std::ptr::null()).is_null() };
     if policy.custom_desktop && desktop.exists() && !up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
+    if !policy.custom_desktop && replace_on() && desktop.exists() && !intercept_up() {
+        log(&format!("intercept spawn -> {:?}", quiet(&desktop).arg("--intercept").spawn().map(|_| ())));
+    }
     if replace {
         // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
         thread::spawn(move || overlay_watch(policy, desktop, up));
@@ -140,6 +144,12 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
             native_retry = Instant::now();
             if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
+        }
+        if !policy.custom_desktop && replace_on() && desktop.exists() {
+            let up_now = unsafe { !FindWindowExW(HWND_MESSAGE, std::ptr::null_mut(), wide("RxClassicIntercept").as_ptr(), std::ptr::null()).is_null() };
+            if !up_now {
+                log(&format!("intercept respawn -> {:?}", quiet(&desktop).arg("--intercept").spawn().map(|_| ())));
+            }
         }
         if replace && !killed {
             // both our surfaces must be on screen before the system's one goes away

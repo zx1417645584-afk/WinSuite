@@ -15,7 +15,8 @@ impl FlyPress {
 }
 
 pub(super) unsafe fn cancel_fly_press(hwnd: HWND) {
-    if FLY_PRESS.take().is_some() && GetCapture() == hwnd { ReleaseCapture(); }
+    FLY_PRESS.take(); super::fly_wnd::clear_rpress();
+    if GetCapture() == hwnd { ReleaseCapture(); }
 }
 
 pub(super) fn fly_hint(empty: bool) -> &'static str {

@@ -86,6 +86,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         crate::edits::update_search_hint();
                     }
                     let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+                    ShowWindow(edit, SW_SHOW);
                     SetFocus(edit);
                     SendMessageW(edit, EM_SETSEL, 0, -1);
                 }

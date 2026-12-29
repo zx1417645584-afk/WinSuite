@@ -28,10 +28,29 @@ fn drive_root(path: &str) -> Option<PathBuf> {
     matches!(path.as_bytes(), [d, b':'] if d.is_ascii_alphabetic()).then(|| format!(r"{path}\").into())
 }
 
+/// Cleans a pasted address string: strips whitespace, quotes, invisible Unicode bidi/BOM marks
+/// (e.g. U+202A copied from Windows Properties), `file:///` prefix, and normalizes forward slashes
+/// on drive paths (`C:/foo` -> `C:\foo`).
+fn clean_address_raw(raw: &str) -> String {
+    let s = raw
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'))
+        .trim_matches(|c: char| matches!(c, '"' | '\''))
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'));
+    let s = s.strip_prefix("file:///").or_else(|| s.strip_prefix("FILE:///")).unwrap_or(s);
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\') {
+        s.replace('/', "\\")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Expand a leading environment variable as a folder path, not as a command or its arguments.
 pub(super) fn address_path(raw: &str) -> PathBuf {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let cleaned = clean_address_raw(raw);
+    let raw = cleaned.as_str();
     if !raw.starts_with('%') { return drive_root(raw).unwrap_or_else(|| raw.into()); }
     let src: Vec<u16> = raw.encode_utf16().chain([0]).collect();
     let n = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), std::ptr::null_mut(), 0) };
@@ -365,6 +384,13 @@ mod path_tests {
         assert_eq!(inside.as_os_str(), r"D:\Games");
         assert_eq!(up_target(&address_path("d:")), Some(PathBuf::from(THIS_PC)));
         for other in [":", "dd:", "é:", "cmd", r"D:\Games"] { assert_eq!(address_path(other).as_os_str(), other); }
+    }
+
+    #[test]
+    fn cleans_pasted_quotes_bidi_marks_file_uri_and_forward_slashes() {
+        assert_eq!(address_path("\u{202A}\"I:/winrust/WinRust-DeskPilot-Pack\"\u{202C}"), PathBuf::from(r"I:\winrust\WinRust-DeskPilot-Pack"));
+        assert_eq!(address_path("file:///C:/Program Files/WinRust"), PathBuf::from(r"C:\Program Files\WinRust"));
+        assert_eq!(address_path("  'D:/WinRust-custom'  "), PathBuf::from(r"D:\WinRust-custom"));
     }
 }
 

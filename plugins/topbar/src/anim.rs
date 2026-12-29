@@ -257,6 +257,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         finish_bar_slide(hwnd);
         InvalidateRect(hwnd, null(), 0); // a bar first painted off screen got no WM_PAINT: per-pixel it would stay blank
         if p == 0.0 {
+            if GetCapture() == hwnd { ReleaseCapture(); }
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
             mac::corner_hide();
         }

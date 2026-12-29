@@ -26,7 +26,7 @@ thread_local! {
 pub(super) unsafe fn create_host() {
     let (hi, tc) = (GetModuleHandleW(null()), wide("Shell_TrayWnd"));
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() }); // again after explorer_gone: fails, the class stays
-    let host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tc.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null());
+    let host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, tc.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null());
     HOST.set(host);
     HOST_HWND.store(host as isize, Relaxed);
     // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (icon data).
@@ -146,11 +146,12 @@ pub(crate) unsafe fn sync_host() {
     }
     let (mut r, mut c) = (RECT::default(), RECT::default());
     if GetWindowRect(bar, &mut r) == 0 || GetClientRect(bar, &mut c) == 0 {
-        SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         return;
     }
-    // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
-    SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first,
+    // and stay hidden so external ShowWindow(FindWindow("Shell_TrayWnd"), SW_SHOW) calls can never swallow bar clicks.
+    SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_HIDEWINDOW);
     if NOTIFY.get().is_null() {
         let (hi, class) = (GetModuleHandleW(null()), wide("TrayNotifyWnd"));
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });

@@ -178,6 +178,18 @@ pub(super) fn taskband(skip: &mut Vec<HWND>, code: WPARAM, w: HWND, alive: impl 
 }
 
 pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // External apps calling ShowWindow(FindWindow("Shell_TrayWnd"), SW_SHOW) find our topmost host first.
+    // Keep it permanently hidden and click-through so it can never cover the bar and swallow mouse clicks.
+    if msg == WM_WINDOWPOSCHANGING && lp != 0 {
+        let wp_info = &mut *(lp as *mut WINDOWPOS);
+        if (wp_info.flags & SWP_SHOWWINDOW) != 0 {
+            wp_info.flags = (wp_info.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
+        }
+        return 0;
+    }
+    if msg == WM_NCHITTEST {
+        return HTTRANSPARENT as LRESULT;
+    }
     if msg == SET_OVERLAY {
         set_overlay(wp as HWND, lp as HICON);
         return 0;

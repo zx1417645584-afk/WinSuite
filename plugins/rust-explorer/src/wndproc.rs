@@ -317,7 +317,19 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                     } else if is_this_pc_address(text) || text.eq_ignore_ascii_case(pc_label()) {
                         load(h, THIS_PC.into());
                     } else {
-                        open_path(h, address_path(text));
+                        let target = address_path(text);
+                        // If the user pasted a full path to a regular file (not an archive we can browse),
+                        // jump straight to its parent folder and select that file.
+                        if target.is_absolute() && zipx::split_zip(&target).is_none() && target.is_file() {
+                            if let (Some(parent), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str())) {
+                                load(h, parent.to_path_buf());
+                                select_row(name);
+                            } else {
+                                open_path(h, target);
+                            }
+                        } else {
+                            open_path(h, target);
+                        }
                     }
                 }
                 SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()); // also undoes a bad path / Esc
