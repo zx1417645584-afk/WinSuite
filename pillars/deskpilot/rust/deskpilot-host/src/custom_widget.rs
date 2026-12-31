@@ -126,6 +126,7 @@ struct CustomWidgetInner {
     fold_anim_active: bool,
     fold_anim_ticks: u32,
     active_fold_matrix: Option<Matrix4x4>,
+    last_fold_interactive: bool,
     last_rim: PrismaticRimParams,
     backdrop_buf: Vec<u8>,
     last_sig: u64,
@@ -293,6 +294,15 @@ impl CustomWidgetInner {
         )
     }
 
+    #[inline]
+    fn is_fold_interactive(&self) -> bool {
+        crate::spatial_zones::is_spatial_fold_interactive(
+            self.dragging,
+            self.resizing,
+            self.fold_anim_active,
+        )
+    }
+
     fn apply_spatial_fold_matrix_with_pose(&mut self, glass: &NativeGlassLib, pose: SpatialPose) {
         let mat = if self.fold_cfg.enabled {
             build_dcomp_wing_fold_matrix(
@@ -307,8 +317,14 @@ impl CustomWidgetInner {
         } else {
             None
         };
-        let _ = glass.dcomp_set_spatial_fold_3d(self.dcomp_host, mat.as_ref());
+        let interactive = self.is_fold_interactive();
+        let _ = glass.dcomp_set_spatial_fold_3d_interactive(
+            self.dcomp_host,
+            mat.as_ref(),
+            interactive,
+        );
         self.active_fold_matrix = mat;
+        self.last_fold_interactive = interactive;
     }
 
     #[allow(dead_code)]
@@ -1035,7 +1051,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
         WM_CAPTURECHANGED => {
             crate::desktop_layout::hide_magnetic_seams();
             with_cw(hwnd, |w| {
-                let was_active = (w.dragging && w.drag_moved) || w.resizing;
+                let was_active = w.dragging || w.resizing || w.last_fold_interactive;
                 w.dragging = false;
                 w.drag_moved = false;
                 w.resizing = false;
@@ -1140,6 +1156,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                 w.drag_moved = false;
                 w.drag_start_cursor = pt;
                 w.drag_start_logical = (w.logical_x, w.logical_y);
+                w.disarm_fold_anim_timer();
                 w.set_canvas_drag_active(true);
                 let (max_px, max_py) = crate::widgets::base::compute_max_widget_fold_padding(
                     w.logical_w,
@@ -1486,6 +1503,8 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                                     SWP_NOACTIVATE,
                                 );
                             }
+                            w.present_glass();
+                        } else if w.last_fold_interactive {
                             w.present_glass();
                         }
                     }
@@ -2228,6 +2247,7 @@ impl CustomWidgetManager {
                     fold_anim_active: false,
                     fold_anim_ticks: 0,
                     active_fold_matrix: None,
+                    last_fold_interactive: false,
                     last_rim: PrismaticRimParams::disabled(),
                     backdrop_buf: Vec::new(),
                     last_sig: 0,
@@ -2280,7 +2300,10 @@ impl CustomWidgetManager {
                                 .as_ref()
                                 .map(|gl| gl.wallpaper_signature())
                                 .unwrap_or(0);
-                            if w.backdrop_buf.is_empty() || sig != w.last_sig {
+                            if w.backdrop_buf.is_empty()
+                                || sig != w.last_sig
+                                || w.last_fold_interactive
+                            {
                                 w.present_glass();
                             }
                         }
@@ -2516,6 +2539,7 @@ mod tests {
             fold_anim_active: false,
             fold_anim_ticks: 0,
             active_fold_matrix: None,
+            last_fold_interactive: false,
             last_rim: PrismaticRimParams::disabled(),
             backdrop_buf: Vec::new(),
             last_sig: 0,
@@ -2640,6 +2664,7 @@ mod tests {
             fold_anim_active: false,
             fold_anim_ticks: 0,
             active_fold_matrix: None,
+            last_fold_interactive: false,
             last_rim: PrismaticRimParams::disabled(),
             backdrop_buf: Vec::new(),
             last_sig: 0,

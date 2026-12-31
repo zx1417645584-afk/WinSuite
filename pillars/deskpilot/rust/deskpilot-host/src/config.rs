@@ -434,6 +434,7 @@ impl Default for AutoWatchConfig {
 pub struct DynamicIslandConfig {
     pub enabled: bool,
     pub expanded: bool,
+    pub shelf_enabled: bool,
     pub skin: String,
     pub top_margin_px: i32,
     pub horizontal_offset_px: i32,
@@ -444,6 +445,7 @@ impl Default for DynamicIslandConfig {
         Self {
             enabled: false,
             expanded: false,
+            shelf_enabled: true,
             skin: "liquid".to_string(),
             top_margin_px: 10,
             horizontal_offset_px: 0,
@@ -1243,6 +1245,11 @@ pub fn parse_host_config_json(json: &str) -> HostConfig {
     if let Some(di_obj) = extract_json_object_block(json, "DynamicIsland") {
         if let Some(b) = find_json_bool(di_obj, "Enabled") { cfg.dynamic_island.enabled = b; }
         if let Some(b) = find_json_bool(di_obj, "Expanded") { cfg.dynamic_island.expanded = b; }
+        if let Some(b) = find_json_bool(di_obj, "ShelfEnabled")
+            .or_else(|| find_json_bool(di_obj, "shelf_enabled"))
+        {
+            cfg.dynamic_island.shelf_enabled = b;
+        }
         if let Some(s) = find_json_string(di_obj, "Skin") { if !s.is_empty() { cfg.dynamic_island.skin = s; } }
         if let Some(v) = find_json_i32(di_obj, "TopMarginPx") { cfg.dynamic_island.top_margin_px = v.clamp(0, 200); }
         if let Some(v) = find_json_i32(di_obj, "HorizontalOffsetPx") { cfg.dynamic_island.horizontal_offset_px = v; }

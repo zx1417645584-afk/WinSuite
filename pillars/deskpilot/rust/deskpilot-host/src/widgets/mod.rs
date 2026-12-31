@@ -406,7 +406,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_CAPTURECHANGED => {
             crate::desktop_layout::hide_magnetic_seams();
             let _ = with_widget(hwnd, |w| {
-                let was_active = (w.dragging && w.drag_moved) || w.resizing;
+                let was_active = w.dragging || w.resizing || w.last_fold_interactive;
                 w.dragging = false;
                 w.drag_moved = false;
                 w.resizing = false;
@@ -874,6 +874,8 @@ unsafe extern "system" fn widget_wnd_proc(
                                 SWP_NOZORDER | SWP_NOACTIVATE,
                             );
                         }
+                        w.present_glass();
+                    } else if w.last_fold_interactive {
                         w.present_glass();
                     }
                 }
@@ -1651,6 +1653,7 @@ impl WidgetsManager {
                     fold_anim_active: false,
                     fold_anim_ticks: 0,
                     active_fold_matrix: None,
+                    last_fold_interactive: false,
                     last_rim: PrismaticRimParams::disabled(),
                     backdrop_buf: Vec::new(),
                     last_sig: 0,
@@ -1754,7 +1757,10 @@ impl WidgetsManager {
                                 .as_ref()
                                 .map(|gl| w.current_backdrop_sig(gl))
                                 .unwrap_or(0);
-                            if w.backdrop_buf.is_empty() || sig != w.last_sig {
+                            if w.backdrop_buf.is_empty()
+                                || sig != w.last_sig
+                                || w.last_fold_interactive
+                            {
                                 w.present_glass();
                             }
                         }
@@ -1950,6 +1956,7 @@ mod tests {
             fold_anim_active: false,
             fold_anim_ticks: 0,
             active_fold_matrix: None,
+            last_fold_interactive: false,
             last_rim: PrismaticRimParams::disabled(),
             backdrop_buf: Vec::new(),
             last_sig: 0,
@@ -2720,5 +2727,22 @@ mod tests {
         assert!(should_present_widget_after_tick(false, false));
         assert!(!should_present_widget_after_tick(true, true));
         assert!(should_present_widget_after_tick(true, false));
+    }
+
+    #[test]
+    fn widget_fold_interactive_tracks_drag_resize_and_fold_anim() {
+        let mut w = make_headless_widget(WidgetKind::Clock);
+        assert!(!w.is_fold_interactive());
+        w.dragging = true;
+        assert!(w.is_fold_interactive());
+        w.dragging = false;
+        assert!(!w.is_fold_interactive());
+        w.resizing = true;
+        assert!(w.is_fold_interactive());
+        w.resizing = false;
+        w.fold_anim_active = true;
+        assert!(w.is_fold_interactive());
+        w.fold_anim_active = false;
+        assert!(!w.is_fold_interactive());
     }
 }

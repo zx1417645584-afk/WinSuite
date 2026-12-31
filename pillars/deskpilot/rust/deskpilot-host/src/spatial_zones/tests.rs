@@ -2798,3 +2798,104 @@ fn eight_way_resize_hit_test_and_geometry_with_obstacle_clamping() {
     );
     assert!((clamped_e.right() - 552.0).abs() < 0.01, "expected right edge stopped at 560 - 8 = 552, got {}", clamped_e.right());
 }
+
+#[test]
+fn spatial_fold_interactive_helper_and_dedup_never_skip_settle_transition() {
+    // 1. All 8 boolean combinations of (dragging, resizing, fold_anim_active)
+    for dragging in [false, true] {
+        for resizing in [false, true] {
+            for fold_anim_active in [false, true] {
+                assert_eq!(
+                    is_spatial_fold_interactive(dragging, resizing, fold_anim_active),
+                    dragging || resizing || fold_anim_active
+                );
+            }
+        }
+    }
+
+    let mat_a = build_dcomp_wing_fold_matrix(40.0, 80.0, 0.0, 0.0, 1920.0, 1032.0, 10.0)
+        .expect("10deg wing fold matrix");
+    let mat_b = build_dcomp_wing_fold_matrix(40.0, 80.0, 0.0, 0.0, 1920.0, 1032.0, 6.0)
+        .expect("6deg wing fold matrix");
+
+    // 2. First application is never skipped
+    assert!(!should_skip_spatial_fold_apply(
+        false,
+        None,
+        None,
+        false,
+        false
+    ));
+    assert!(!should_skip_spatial_fold_apply(
+        false,
+        Some(&mat_a),
+        Some(&mat_a),
+        false,
+        false
+    ));
+
+    // 3. Identical matrix + identical interactive state can be deduplicated
+    assert!(should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        Some(&mat_a),
+        false,
+        false
+    ));
+    assert!(should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        Some(&mat_a),
+        true,
+        true
+    ));
+    assert!(should_skip_spatial_fold_apply(
+        true,
+        None,
+        None,
+        false,
+        false
+    ));
+
+    // 4. CRITICAL: interactive true -> false at IDENTICAL matrix must NEVER be skipped
+    // so the settled card always flushes interactive=false before 2x RGSS-8 bake!
+    assert!(!should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        Some(&mat_a),
+        true,
+        false
+    ));
+    assert!(!should_skip_spatial_fold_apply(
+        true,
+        None,
+        None,
+        true,
+        false
+    ));
+
+    // 5. interactive false -> true at identical matrix must NEVER be skipped
+    assert!(!should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        Some(&mat_a),
+        false,
+        true
+    ));
+
+    // 6. Different matrix with same interactive state must NEVER be skipped
+    assert!(!should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        Some(&mat_b),
+        true,
+        true
+    ));
+    assert!(!should_skip_spatial_fold_apply(
+        true,
+        Some(&mat_a),
+        None,
+        false,
+        false
+    ));
+}

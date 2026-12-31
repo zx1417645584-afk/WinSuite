@@ -199,6 +199,7 @@ pub(crate) struct SpatialZoneInstance {
     pub(crate) fold_anim_ticks: u32,
     pub(crate) active_fold_matrix: Option<Matrix4x4>,
     pub(crate) fold_matrix_applied: bool,
+    pub(crate) last_fold_interactive: bool,
     pub(crate) last_rim: PrismaticRimParams,
     pub(crate) backdrop_buf: Vec<u8>,
     pub(crate) last_sig: u64,
@@ -216,6 +217,28 @@ pub(crate) struct SpatialZoneInstance {
 #[inline]
 pub(crate) fn spatial_obstacle_id(card_key: &str) -> String {
     format!("spatial::{card_key}")
+}
+
+#[inline]
+pub(crate) fn is_spatial_fold_interactive(
+    dragging: bool,
+    resizing: bool,
+    fold_anim_active: bool,
+) -> bool {
+    dragging || resizing || fold_anim_active
+}
+
+#[inline]
+pub(crate) fn should_skip_spatial_fold_apply(
+    already_applied: bool,
+    prev_matrix: Option<&Matrix4x4>,
+    next_matrix: Option<&Matrix4x4>,
+    prev_interactive: bool,
+    next_interactive: bool,
+) -> bool {
+    already_applied
+        && prev_interactive == next_interactive
+        && fold_matrix_approx_eq(prev_matrix, next_matrix)
 }
 
 #[inline]
@@ -439,14 +462,28 @@ impl SpatialZoneInstance {
         } else {
             None
         };
-        if self.fold_matrix_applied
-            && fold_matrix_approx_eq(self.active_fold_matrix.as_ref(), mat.as_ref())
-        {
+        let interactive = is_spatial_fold_interactive(
+            self.dragging,
+            self.resizing,
+            self.fold_anim_active,
+        );
+        if should_skip_spatial_fold_apply(
+            self.fold_matrix_applied,
+            self.active_fold_matrix.as_ref(),
+            mat.as_ref(),
+            self.last_fold_interactive,
+            interactive,
+        ) {
             return;
         }
-        let _ = glass.dcomp_set_spatial_fold_3d(self.dcomp_host, mat.as_ref());
+        let _ = glass.dcomp_set_spatial_fold_3d_interactive(
+            self.dcomp_host,
+            mat.as_ref(),
+            interactive,
+        );
         self.active_fold_matrix = mat;
         self.fold_matrix_applied = true;
+        self.last_fold_interactive = interactive;
     }
 
     pub(crate) fn map_client_to_card(&self, client_x: f32, client_y: f32) -> (f32, f32) {
@@ -1617,6 +1654,7 @@ impl SpatialZoneManager {
                     fold_anim_ticks: 0,
                     active_fold_matrix: None,
                     fold_matrix_applied: false,
+                    last_fold_interactive: false,
                     last_rim: PrismaticRimParams::disabled(),
                     backdrop_buf: Vec::new(),
                     last_sig: 0,
@@ -1694,7 +1732,10 @@ impl SpatialZoneManager {
                                 .as_ref()
                                 .map(|g| z.current_backdrop_sig(g))
                                 .unwrap_or(0);
-                            if z.backdrop_buf.is_empty() || sig != z.last_sig {
+                            if z.backdrop_buf.is_empty()
+                                || sig != z.last_sig
+                                || z.last_fold_interactive
+                            {
                                 z.present_glass();
                             }
                         }

@@ -2459,6 +2459,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         z.drag_start_cursor = cur;
                         z.drag_start_logical = (z.layout.logical_x, z.layout.logical_y);
                         z.disarm_drag_settle_timer();
+                        z.disarm_fold_anim_timer();
                         z.present_glass();
                         return (!z.items.is_empty(), false);
                     }
@@ -2488,6 +2489,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         z.last_drag_move_at = None;
                         z.selected_item = None;
                         z.disarm_drag_settle_timer();
+                        z.disarm_fold_anim_timer();
                         z.set_smooth_active(true);
                         z.set_canvas_drag_active(true);
                         z.present_glass();
@@ -2513,6 +2515,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         z.drag_start_cursor = cur;
                         z.drag_start_logical = (z.layout.logical_x, z.layout.logical_y);
                         z.disarm_drag_settle_timer();
+                        z.disarm_fold_anim_timer();
                         z.present_glass();
                         (false, false)
                     }

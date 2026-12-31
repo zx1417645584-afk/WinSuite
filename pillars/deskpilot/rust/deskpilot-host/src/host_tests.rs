@@ -386,6 +386,7 @@ fn dynamic_island_geometry_avoids_topbar_and_hittests_actions() {
     let cfg = config::DynamicIslandConfig {
         enabled: true,
         expanded: false,
+        shelf_enabled: true,
         skin: "liquid".into(),
         top_margin_px: 10,
         horizontal_offset_px: 0,

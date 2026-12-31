@@ -634,6 +634,19 @@ impl NativeGlassLib {
         h.set_spatial_fold_3d(matrix)
     }
 
+    pub fn dcomp_set_spatial_fold_3d_interactive(
+        &self,
+        host: *mut c_void,
+        matrix: Option<&windows_numerics::Matrix4x4>,
+        interactive: bool,
+    ) -> bool {
+        if host.is_null() {
+            return false;
+        }
+        let h = unsafe { &mut *(host as *mut DCompSurfaceHost) };
+        h.set_spatial_fold_3d_interactive(matrix, interactive)
+    }
+
     pub fn dcomp_release_surface(&self, host: *mut c_void) {
         if !host.is_null() {
             let h = unsafe { &mut *(host as *mut DCompSurfaceHost) };

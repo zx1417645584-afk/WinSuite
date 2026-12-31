@@ -648,6 +648,7 @@ pub struct WidgetInstance {
     pub fold_anim_active: bool,
     pub fold_anim_ticks: u32,
     pub active_fold_matrix: Option<Matrix4x4>,
+    pub last_fold_interactive: bool,
     pub last_rim: PrismaticRimParams,
     pub backdrop_buf: Vec<u8>,
     pub last_sig: u64,
@@ -820,10 +821,25 @@ impl WidgetInstance {
         }
     }
 
+    #[inline]
+    pub fn is_fold_interactive(&self) -> bool {
+        crate::spatial_zones::is_spatial_fold_interactive(
+            self.dragging,
+            self.resizing,
+            self.fold_anim_active,
+        )
+    }
+
     pub fn apply_spatial_fold_matrix_with_pose(&mut self, glass: &NativeGlassLib, pose: SpatialPose) {
         let mat = self.compute_fold_matrix_with_pose(pose);
-        let _ = glass.dcomp_set_spatial_fold_3d(self.dcomp_host, mat.as_ref());
+        let interactive = self.is_fold_interactive();
+        let _ = glass.dcomp_set_spatial_fold_3d_interactive(
+            self.dcomp_host,
+            mat.as_ref(),
+            interactive,
+        );
         self.active_fold_matrix = mat;
+        self.last_fold_interactive = interactive;
     }
 
     #[allow(dead_code)]
