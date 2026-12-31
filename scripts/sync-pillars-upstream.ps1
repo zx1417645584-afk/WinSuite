@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Sync official upstream sources for the Four Pillars (Argus, Rustyfiles, DeskPilot)
-    into D:\WinRust-custom\pillars\ via clean `git archive HEAD` snapshots (zero nested .git)
+    into D:\WinSuite\pillars\ via clean `git archive HEAD` snapshots (zero nested .git)
     and update pillars\UPSTREAM_SYNC.json.
 
 .PARAMETER Pillars
@@ -111,7 +111,7 @@ try {
         $winrustSha = (& git -C $RepoRoot rev-parse HEAD).Trim()
         $manifest['winrust'] = [ordered]@{
             upstream_url  = 'https://github.com/HuhDept/WinRust.git'
-            custom_origin = 'https://github.com/zx1417645584-afk/WinRust-custom.git'
+            custom_origin = 'https://github.com/zx1417645584-afk/WinSuite.git'
             branch        = $winrustBranch
             commit_sha    = $winrustSha
             license       = 'MIT OR Apache-2.0'

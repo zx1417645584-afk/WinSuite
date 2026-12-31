@@ -4,7 +4,7 @@
     "pillars":  {
                     "winrust":  {
                                     "upstream_url":  "https://github.com/HuhDept/WinRust.git",
-                                    "custom_origin":  "https://github.com/zx1417645584-afk/WinRust-custom.git",
+                                    "custom_origin":  "https://github.com/zx1417645584-afk/WinSuite.git",
                                     "branch":  "main",
                                     "commit_sha":  "426130254133b9dac5e921afa785b93e6376bced",
                                     "license":  "MIT OR Apache-2.0",
