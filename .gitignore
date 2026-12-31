@@ -7,3 +7,8 @@ target/
 !/.claude/settings.json
 CLAUDE.md
 .agent-notes/
+/dist/
+pillars/*/target/
+pillars/deskpilot/rust/target/
+pillars/deskpilot/bin/
+pillars/deskpilot/obj/

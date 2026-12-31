@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>12.0</LangVersion>
+    <StartupObject>DeskPilot.PerformanceTests</StartupObject>
+    <AssemblyName>DeskPilot.Tests</AssemblyName>
+    <RootNamespace>DeskPilot</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <EnableDefaultPageItems>false</EnableDefaultPageItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <NoWarn>$(NoWarn);CA1416;SYSLIB0014;SYSLIB0050;CS0618</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\src\**\*.cs" LinkBase="src" />
+    <Compile Include="*.cs" />
+    <EmbeddedResource Include="..\assets\deskpilot.ico" LogicalName="deskpilot.ico" />
+    <EmbeddedResource Include="..\assets\shaders\liquid_glass.ps" LogicalName="liquid_glass.ps" />
+    <EmbeddedResource Include="..\assets\shaders\liquid_glass_zone.ps" LogicalName="liquid_glass_zone.ps" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\native\bin\x64\DeskPilot.NativeCore.dll" Condition="Exists('..\native\bin\x64\DeskPilot.NativeCore.dll')" CopyToOutputDirectory="PreserveNewest" Link="DeskPilot.NativeCore.dll" />
+    <None Include="..\native\bin\x64\DeskPilot.NativeGlass.dll" Condition="Exists('..\native\bin\x64\DeskPilot.NativeGlass.dll')" CopyToOutputDirectory="PreserveNewest" Link="DeskPilot.NativeGlass.dll" />
+    <None Include="..\native\bin\x64\DeskPilot.NativeScan.dll" Condition="Exists('..\native\bin\x64\DeskPilot.NativeScan.dll')" CopyToOutputDirectory="PreserveNewest" Link="DeskPilot.NativeScan.dll" />
+    <None Include="..\native\bin\x64\deskpilot-wallpaper.exe" Condition="Exists('..\native\bin\x64\deskpilot-wallpaper.exe')" CopyToOutputDirectory="PreserveNewest" Link="deskpilot-wallpaper.exe" />
+    <None Include="..\native\bin\x64\deskpilot-setup.exe" Condition="Exists('..\native\bin\x64\deskpilot-setup.exe')" CopyToOutputDirectory="PreserveNewest" Link="deskpilot-setup.exe" />
+    <None Include="..\native\bin\x64\deskpilot-host.exe" Condition="Exists('..\native\bin\x64\deskpilot-host.exe')" CopyToOutputDirectory="PreserveNewest" Link="deskpilot-host.exe" />
+  </ItemGroup>
+</Project>

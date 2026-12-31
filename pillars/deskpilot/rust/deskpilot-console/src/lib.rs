@@ -1,0 +1,31 @@
+//! Pure-Rust DeskPilot Console core architecture (Wave 1: Theme, Layout, Direct2D/DComp Renderer;
+//! Wave 2: Native Chinese IME Text Input & Lume Liquid Glass Widgets;
+//! Wave 3: 1:1 Frameless Shell State Machine & Module 0 Acceptance Workbench).
+
+pub mod ai_store;
+pub mod ai_view;
+pub mod beauty_view;
+pub mod cleanup_store;
+pub mod cleanup_view;
+pub mod config_store;
+pub mod desktop_scan;
+pub mod dpapi;
+pub mod ime_input;
+pub mod ipc_client;
+pub mod ipc_server;
+pub mod layout;
+pub mod maintenance_store;
+pub mod maintenance_view;
+pub mod renderer;
+pub mod settings_view;
+pub mod shell;
+pub mod storage_view;
+pub mod theme;
+pub mod wallpaper_store;
+pub mod wallpapers_view;
+pub mod widget_studio_store;
+pub mod widget_studio_view;
+pub mod widgets;
+pub mod workshop_store;
+pub mod workshop_view;
+pub mod zones_view;

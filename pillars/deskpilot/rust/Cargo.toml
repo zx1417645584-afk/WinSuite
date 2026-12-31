@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "deskpilot-core",
+    "deskpilot-glass",
+    "deskpilot-scan",
+    "deskpilot-wallpaper",
+    "deskpilot-setup",
+    "deskpilot-host",
+    "deskpilot-console",
+    "scene-engine/pkg",
+    "scene-engine/scene",
+    "scene-engine/audio",
+    "scene-engine/script",
+    "scene-engine/render",
+    "scene-engine/desktop-host",
+    "scene-engine/web",
+]
+
+[workspace.package]
+version = "2.6.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.deskpilot-core]
+opt-level = 3
+
+[profile.release.package.deskpilot-glass]
+opt-level = 3
+
+[profile.release.package.deskpilot-scan]
+opt-level = 3
+
+[profile.release.package.deskpilot-wallpaper]
+opt-level = 3
+
+[profile.release.package.frame-pkg]
+opt-level = 3
+
+[profile.release.package.frame-scene]
+opt-level = 3
+
+[profile.release.package.frame-render]
+opt-level = 3
+
+[profile.release.package.frame-script]
+opt-level = 3
+
+[profile.dev-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+incremental = true

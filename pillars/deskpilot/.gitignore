@@ -1,0 +1,32 @@
+# Runtime & user data (root-anchored, never track)
+/data/
+/DeskPilotRuntime/
+/recordings/
+/.maintenance/
+/logs/
+
+# Build & release binaries
+/DeskPilot.exe
+/DeskPilot-Setup*.exe
+/tests/DeskPilot.Tests.exe
+/installer/SmokeRun/
+/installer/publish-*/
+/installer/*.zip
+/installer/UninstallStub-*.exe
+/bin/
+/obj/
+/tests/bin/
+/tests/obj/
+/native/bin/
+/native/*/build-x64/
+/rust/target/
+/dist/
+/build/
+*.pdb
+*.log
+*.tmp
+
+# Heavy third-party & binary wallpaper media assets (>2 GB, root-anchored so src/Wallpaper/ is tracked!)
+/Wallpaper/
+/wallpapers/
+/新建文件夹/

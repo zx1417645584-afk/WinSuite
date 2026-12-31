@@ -1,0 +1,40 @@
+[package]
+name = "deskpilot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "deskpilot_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["qjs"]
+qjs = ["dep:rquickjs"]
+
+[dependencies]
+rquickjs = { version = "0.15.0", optional = true }
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

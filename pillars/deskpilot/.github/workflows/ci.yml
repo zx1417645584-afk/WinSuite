@@ -1,0 +1,54 @@
+name: DeskPilot CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    name: Windows x64 Quality Gate (Audit + Rust + .NET 8)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Rust toolchain (stable + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Static governance & architecture boundary audit
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\audit-skills.ps1
+          powershell -ExecutionPolicy Bypass -File .\scripts\audit-boundaries.ps1
+
+      - name: Rust clippy & full workspace unit tests (all 13 crates)
+        working-directory: rust
+        run: |
+          cargo clippy --all-targets -p deskpilot-core -p deskpilot-glass -p deskpilot-scan -p deskpilot-wallpaper -p deskpilot-setup -p deskpilot-host -- -D warnings
+          cargo test --workspace
+
+      - name: Build Rust binaries (dev-release) & .NET 8 test suite
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\build-rust.ps1 -Offline:$false -Profile dev-release
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -SkipRust
