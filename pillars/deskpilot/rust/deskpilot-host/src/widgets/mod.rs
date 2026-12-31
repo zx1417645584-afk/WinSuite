@@ -24,7 +24,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     GetWindowRect, IDC_SIZENWSE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowPos, ShowWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -53,8 +54,9 @@ use crate::providers::{cached_weather, request_weather_async};
 use crate::smtc::NativeCoreSmtc;
 
 use base::{
-    CTX_CMD_HIDE, CTX_CMD_PRIMARY, CTX_CMD_REFRESH, CTX_CMD_RESET_SIZE, CTX_CMD_TOGGLE_EDIT,
-    TIMER_WIDGET_DRAG_SETTLE_ID, TIMER_WIDGET_FOLD_ANIM_ID, TIMER_WIDGET_MEDIA_FEEDBACK_ID,
+    CTX_CMD_HIDE, CTX_CMD_MOVE_PAGE_BASE, CTX_CMD_PRIMARY, CTX_CMD_REFRESH, CTX_CMD_RESET_SIZE,
+    CTX_CMD_TOGGLE_EDIT, CTX_CMD_TOGGLE_PIN_ALL_PAGES, TIMER_WIDGET_DRAG_SETTLE_ID,
+    TIMER_WIDGET_FOLD_ANIM_ID, TIMER_WIDGET_MEDIA_FEEDBACK_ID,
     TIMER_WIDGET_TICK_ID, WIDGET_CONFIG_SAVE_LOCK, WIDGET_DRAG_SETTLE_MS, WM_HOST_SYNC_OVERLAYS,
     WM_WIDGET_WEATHER_READY, WidgetInstance, WidgetKind, WidgetRuntimeState,
     compute_default_widget_position_with_obstacles, compute_max_widget_fold_padding,
@@ -66,6 +68,99 @@ thread_local! {
     static ACTIVE_WIDGETS: RefCell<Vec<WidgetInstance>> = RefCell::new(Vec::new());
     static WIDGET_EDIT_FOCUSED_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WIDGETS_HOST_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn compute_widget_resize_target(w: &WidgetInstance, cur: POINT) -> (i32, i32) {
+    let dx_px = (cur.x - w.resize_start_cursor.0) as f32;
+    let dy_px = (cur.y - w.resize_start_cursor.1) as f32;
+    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
+        w.metrics.dpi_scale_x
+    } else {
+        1.0
+    };
+    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
+        w.metrics.dpi_scale_y
+    } else {
+        1.0
+    };
+    let (snapped_w, snapped_h) = snap_widget_resize_size(
+        w.kind,
+        w.resize_start_w + dx_px,
+        w.resize_start_h + dy_px,
+        dpi_x,
+        dpi_y,
+    );
+    let work_rect = RectF::new(
+        w.metrics.work_left as f32,
+        w.metrics.work_top as f32,
+        w.metrics.work_w as f32,
+        w.metrics.work_h as f32,
+    );
+    let grid = DesktopSurfaceGrid::from_work_area(
+        work_rect,
+        dpi_x,
+        dpi_y,
+        crate::desktop_layout::current_magnetic_gap_px() as f32,
+        crate::desktop_layout::current_dock_reserved_bottom_px(),
+    );
+    let safe = grid.safe_work_area();
+    let safe_r = (safe.x + safe.w).round() as i32;
+    let safe_b = (safe.y + safe.h).round() as i32;
+    let (min_lw, min_lh) = w.kind.min_logical_size();
+    let min_px_w = (min_lw * dpi_x).round() as i32;
+    let min_px_h = (min_lh * dpi_y).round() as i32;
+    let max_avail_w = (safe_r - w.logical_x).max(min_px_w);
+    let max_avail_h = (safe_b - w.logical_y).max(min_px_h);
+    let new_w = (snapped_w.round() as i32).clamp(min_px_w, max_avail_w);
+    let new_h = (snapped_h.round() as i32).clamp(min_px_h, max_avail_h);
+    (new_w, new_h)
+}
+
+fn compute_widget_drag_dock(
+    w: &WidgetInstance,
+    cur: POINT,
+) -> (DesktopSurfaceGrid, crate::desktop_layout::MagneticDockResult, f32) {
+    let dx_px = cur.x - w.drag_start_cursor.x;
+    let dy_px = cur.y - w.drag_start_cursor.y;
+    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
+        w.metrics.dpi_scale_x
+    } else {
+        1.0
+    };
+    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
+        w.metrics.dpi_scale_y
+    } else {
+        1.0
+    };
+    let work_rect = RectF::new(
+        w.metrics.work_left as f32,
+        w.metrics.work_top as f32,
+        w.metrics.work_w as f32,
+        w.metrics.work_h as f32,
+    );
+    let grid = DesktopSurfaceGrid::from_work_area(
+        work_rect,
+        dpi_x,
+        dpi_y,
+        crate::desktop_layout::current_magnetic_gap_px() as f32,
+        crate::desktop_layout::current_dock_reserved_bottom_px(),
+    );
+    let candidate = RectF::new(
+        (w.drag_start_logical.0 + dx_px) as f32,
+        (w.drag_start_logical.1 + dy_px) as f32,
+        w.logical_w as f32,
+        w.logical_h as f32,
+    );
+    let obs_id = w.obstacle_id();
+    let obstacles = crate::desktop_layout::snapshot_obstacles(Some(&obs_id));
+    let free_mode = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+    let dock = crate::desktop_layout::snap_drag_rect_unified(
+        candidate,
+        &obstacles,
+        &grid,
+        free_mode,
+    );
+    (grid, dock, 0.5 * (dpi_x + dpi_y))
 }
 
 pub(super) fn set_widget_edit_focus_hwnd(hwnd: HWND, focused: bool) {
@@ -99,7 +194,12 @@ where
     })
 }
 
-fn show_widget_context_menu(hwnd: HWND, kind: WidgetKind) -> usize {
+fn show_widget_context_menu(
+    hwnd: HWND,
+    kind: WidgetKind,
+    current_page: u8,
+    pinned_all_pages: bool,
+) -> usize {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -123,6 +223,37 @@ fn show_widget_context_menu(hwnd: HWND, kind: WidgetKind) -> usize {
         AppendMenuW(menu, MF_STRING, CTX_CMD_TOGGLE_EDIT, edit_w.as_ptr());
         let reset_sz_w = to_wide_z("重置默认尺寸");
         AppendMenuW(menu, MF_STRING, CTX_CMD_RESET_SIZE, reset_sz_w.as_ptr());
+        if crate::spatial_zones::DesktopPagerManager::is_enabled() {
+            let page_count = crate::spatial_zones::DesktopPagerManager::page_count();
+            if page_count > 1 {
+                let sub = CreatePopupMenu();
+                if !sub.is_null() {
+                    let names = crate::spatial_zones::DesktopPagerManager::page_names();
+                    for p in 0..page_count.min(crate::spatial_zones::pager::MAX_DESKTOP_PAGES) {
+                        let name = names.get(p as usize).map(String::as_str).unwrap_or("");
+                        let lbl = if name.is_empty() {
+                            format!("移至第 {} 页", p + 1)
+                        } else {
+                            format!("移至第 {} 页 · {name}", p + 1)
+                        };
+                        let flags = MF_STRING
+                            | if !pinned_all_pages && p == current_page {
+                                MF_CHECKED
+                            } else {
+                                0
+                            };
+                        let lbl_w = to_wide_z(&lbl);
+                        AppendMenuW(sub, flags, CTX_CMD_MOVE_PAGE_BASE + p as usize, lbl_w.as_ptr());
+                    }
+                    AppendMenuW(sub, MF_SEPARATOR, 0, null());
+                    let pin_flags = MF_STRING | if pinned_all_pages { MF_CHECKED } else { 0 };
+                    let pin_w = to_wide_z("固定到所有页");
+                    AppendMenuW(sub, pin_flags, CTX_CMD_TOGGLE_PIN_ALL_PAGES, pin_w.as_ptr());
+                    let sub_title = to_wide_z("桌面分页");
+                    AppendMenuW(menu, MF_POPUP, sub as usize, sub_title.as_ptr());
+                }
+            }
+        }
         let settings_w = to_wide_z("打开小组件设置");
         AppendMenuW(menu, MF_STRING, CTX_CMD_SETTINGS, settings_w.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -290,6 +421,7 @@ unsafe extern "system" fn widget_wnd_proc(
                     }
                     w.resizing = true;
                     w.resize_hovered = true;
+                    w.last_drag_move_at = None;
                     w.resize_start_cursor = (cur.x, cur.y);
                     w.resize_start_w = w.logical_w as f32;
                     w.resize_start_h = w.logical_h as f32;
@@ -328,6 +460,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 }
                 w.dragging = true;
                 w.drag_moved = false;
+                w.last_drag_move_at = None;
                 w.drag_start_cursor = cur;
                 w.drag_start_rect = rc;
                 w.drag_start_logical = (w.logical_x, w.logical_y);
@@ -411,6 +544,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 w.drag_moved = false;
                 w.resizing = false;
                 w.resize_hovered = false;
+                w.last_drag_move_at = None;
                 w.hover_pointer_active = false;
                 w.hover_pointer_nx = 0.0;
                 w.hover_pointer_ny = 0.0;
@@ -433,6 +567,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 w.drag_moved = false;
                 w.resizing = false;
                 w.resize_hovered = false;
+                w.last_drag_move_at = None;
                 w.widget_hovered = false;
                 w.hover_pointer_active = false;
                 w.hover_pointer_nx = 0.0;
@@ -450,38 +585,18 @@ unsafe extern "system" fn widget_wnd_proc(
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             let _ = with_widget(hwnd, |w| {
                 if w.resizing {
+                    let now = std::time::Instant::now();
+                    if w.last_drag_move_at.is_some_and(|t| {
+                        now.duration_since(t) < std::time::Duration::from_millis(16)
+                    }) {
+                        return;
+                    }
+                    w.last_drag_move_at = Some(now);
                     let mut cur = POINT { x: 0, y: 0 };
                     unsafe {
                         GetCursorPos(&mut cur);
                     }
-                    let dx_px = (cur.x - w.resize_start_cursor.0) as f32;
-                    let dy_px = (cur.y - w.resize_start_cursor.1) as f32;
-                    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
-                        w.metrics.dpi_scale_x
-                    } else {
-                        1.0
-                    };
-                    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
-                        w.metrics.dpi_scale_y
-                    } else {
-                        1.0
-                    };
-                    let (snapped_w, snapped_h) = snap_widget_resize_size(
-                        w.kind,
-                        w.resize_start_w + dx_px,
-                        w.resize_start_h + dy_px,
-                        dpi_x,
-                        dpi_y,
-                    );
-                    let work_r = w.metrics.work_left + w.metrics.work_w;
-                    let work_b = w.metrics.work_top + w.metrics.work_h;
-                    let (min_lw, min_lh) = w.kind.min_logical_size();
-                    let max_avail_w =
-                        (work_r - w.logical_x).max((min_lw * dpi_x).round() as i32);
-                    let max_avail_h =
-                        (work_b - w.logical_y).max((min_lh * dpi_y).round() as i32);
-                    let new_w = (snapped_w.round() as i32).min(max_avail_w);
-                    let new_h = (snapped_h.round() as i32).min(max_avail_h);
+                    let (new_w, new_h) = compute_widget_resize_target(w, cur);
                     if new_w != w.logical_w || new_h != w.logical_h {
                         let (pad_x, pad_y) = compute_widget_fold_padding(
                             w.logical_x,
@@ -496,7 +611,6 @@ unsafe extern "system" fn widget_wnd_proc(
                         w.fold_pad_x = pad_x;
                         w.fold_pad_y = pad_y;
                         w.win_rect = (w.logical_x, w.logical_y, new_w, new_h);
-                        w.last_sig = 0;
                         unsafe {
                             SetWindowPos(
                                 hwnd,
@@ -578,6 +692,13 @@ unsafe extern "system" fn widget_wnd_proc(
                     }
                     return;
                 }
+                let now = std::time::Instant::now();
+                if w.last_drag_move_at.is_some_and(|t| {
+                    now.duration_since(t) < std::time::Duration::from_millis(16)
+                }) {
+                    return;
+                }
+                w.last_drag_move_at = Some(now);
                 let mut cur = POINT { x: 0, y: 0 };
                 unsafe {
                     GetCursorPos(&mut cur);
@@ -590,52 +711,14 @@ unsafe extern "system" fn widget_wnd_proc(
                 if !w.drag_moved {
                     return;
                 }
-                let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
-                    w.metrics.dpi_scale_x
-                } else {
-                    1.0
-                };
-                let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
-                    w.metrics.dpi_scale_y
-                } else {
-                    1.0
-                };
-                let work_rect = RectF::new(
-                    w.metrics.work_left as f32,
-                    w.metrics.work_top as f32,
-                    w.metrics.work_w as f32,
-                    w.metrics.work_h as f32,
-                );
-                let grid = DesktopSurfaceGrid::from_work_area(
-                    work_rect,
-                    dpi_x,
-                    dpi_y,
-                    crate::desktop_layout::current_magnetic_gap_px() as f32,
-                    crate::desktop_layout::current_dock_reserved_bottom_px(),
-                );
-                let candidate = RectF::new(
-                    (w.drag_start_logical.0 + dx_px) as f32,
-                    (w.drag_start_logical.1 + dy_px) as f32,
-                    w.logical_w as f32,
-                    w.logical_h as f32,
-                );
-                let obs_id = w.obstacle_id();
-                let obstacles = crate::desktop_layout::snapshot_obstacles(Some(&obs_id));
-                let free_mode =
-                    unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
-                let dock = crate::desktop_layout::snap_drag_rect_unified(
-                    candidate,
-                    &obstacles,
-                    &grid,
-                    free_mode,
-                );
+                let (_grid, dock, avg_dpi) = compute_widget_drag_dock(w, cur);
                 let nx = dock.x.round() as i32;
                 let ny = dock.y.round() as i32;
                 w.logical_x = nx;
                 w.logical_y = ny;
                 w.win_rect.0 = nx;
                 w.win_rect.1 = ny;
-                crate::desktop_layout::show_magnetic_seams(&dock.seams, 0.5 * (dpi_x + dpi_y));
+                crate::desktop_layout::show_magnetic_seams(&dock.seams, avg_dpi);
 
                 // Pure native full-framerate pan move + live GPU 3D spatial fold matrix update
                 // using full unflattened fold angle (`hover_t = 0.0`) so dragging into left/right
@@ -668,11 +751,17 @@ unsafe extern "system" fn widget_wnd_proc(
             let _ = with_widget(hwnd, |w| {
                 if w.resizing {
                     w.resizing = false;
+                    w.last_drag_move_at = None;
                     w.set_smooth_active(false);
                     w.set_canvas_drag_active(false);
+                    let mut cur = POINT { x: 0, y: 0 };
                     unsafe {
+                        GetCursorPos(&mut cur);
                         ReleaseCapture();
                     }
+                    let (final_w, final_h) = compute_widget_resize_target(w, cur);
+                    w.logical_w = final_w;
+                    w.logical_h = final_h;
                     let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
                         w.metrics.dpi_scale_x
                     } else {
@@ -683,8 +772,12 @@ unsafe extern "system" fn widget_wnd_proc(
                     } else {
                         1.0
                     };
-                    let logical_w_unscaled = (w.logical_w as f32 / dpi_x).round() as i32;
-                    let logical_h_unscaled = (w.logical_h as f32 / dpi_y).round() as i32;
+                    let (min_lw, min_lh) = w.kind.min_logical_size();
+                    let (max_lw, max_lh) = w.kind.max_logical_size();
+                    let logical_w_unscaled =
+                        (w.logical_w as f32 / dpi_x).round().clamp(min_lw, max_lw) as i32;
+                    let logical_h_unscaled =
+                        (w.logical_h as f32 / dpi_y).round().clamp(min_lh, max_lh) as i32;
                     let key = w.kind.config_key();
                     w.cfg.custom_sizes.insert(
                         key.to_string(),
@@ -767,42 +860,25 @@ unsafe extern "system" fn widget_wnd_proc(
                     return;
                 }
                 crate::desktop_layout::hide_magnetic_seams();
-                let moved = w.drag_moved;
+                let mut cur = POINT { x: 0, y: 0 };
+                unsafe {
+                    GetCursorPos(&mut cur);
+                    ReleaseCapture();
+                }
+                let moved = w.drag_moved
+                    || (cur.x - w.drag_start_cursor.x).abs() > 3
+                    || (cur.y - w.drag_start_cursor.y).abs() > 3;
                 w.dragging = false;
                 w.drag_moved = false;
+                w.last_drag_move_at = None;
                 w.disarm_drag_settle_timer();
                 w.set_smooth_active(false);
                 w.set_canvas_drag_active(false);
-                unsafe {
-                    ReleaseCapture();
-                }
                 if moved {
-                    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
-                        w.metrics.dpi_scale_x
-                    } else {
-                        1.0
-                    };
-                    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
-                        w.metrics.dpi_scale_y
-                    } else {
-                        1.0
-                    };
-                    let work_rect = RectF::new(
-                        w.metrics.work_left as f32,
-                        w.metrics.work_top as f32,
-                        w.metrics.work_w as f32,
-                        w.metrics.work_h as f32,
-                    );
-                    let grid = DesktopSurfaceGrid::from_work_area(
-                        work_rect,
-                        dpi_x,
-                        dpi_y,
-                        crate::desktop_layout::current_magnetic_gap_px() as f32,
-                        crate::desktop_layout::current_dock_reserved_bottom_px(),
-                    );
+                    let (grid, dock, _) = compute_widget_drag_dock(w, cur);
                     let clamped = grid.clamp_rect_to_safe(RectF::new(
-                        w.logical_x as f32,
-                        w.logical_y as f32,
+                        dock.x.round(),
+                        dock.y.round(),
                         w.logical_w as f32,
                         w.logical_h as f32,
                     ));
@@ -849,6 +925,7 @@ unsafe extern "system" fn widget_wnd_proc(
                             SWP_NOACTIVATE,
                         );
                     }
+                    w.last_sig = 0;
                     w.present_glass();
                     w.save_current_position();
                 } else {
@@ -1043,17 +1120,17 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_RBUTTONUP => {
             let lx = (lparam & 0xFFFF) as i16 as f32;
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-            let kind_opt = with_widget(hwnd, |w| {
+            let ctx_opt = with_widget(hwnd, |w| {
                 let (card_x, card_y) = w.map_client_to_card(lx, ly);
                 if w.is_point_inside_card(card_x, card_y) {
-                    Some(w.kind)
+                    Some((w.kind, w.page_index, w.pinned_all_pages, w.host_hwnd))
                 } else {
                     None
                 }
             })
             .flatten();
-            if let Some(kind) = kind_opt {
-                let cmd = show_widget_context_menu(hwnd, kind);
+            if let Some((kind, current_page, pinned_all_pages, w_host_hwnd)) = ctx_opt {
+                let cmd = show_widget_context_menu(hwnd, kind, current_page, pinned_all_pages);
                 match cmd {
                     CTX_CMD_PRIMARY => {
                         let _ = with_widget(hwnd, |w| {
@@ -1218,6 +1295,34 @@ unsafe extern "system" fn widget_wnd_proc(
                     }
                     CTX_CMD_HIDE => {
                         let _ = with_widget(hwnd, |w| w.hide_and_persist());
+                    }
+                    CTX_CMD_TOGGLE_PIN_ALL_PAGES => {
+                        let host = if w_host_hwnd != 0 {
+                            w_host_hwnd as usize
+                        } else {
+                            WIDGETS_HOST_HWND.with(|c| c.get()) as usize
+                        };
+                        let _ = crate::spatial_zones::DesktopPagerManager::toggle_widget_pin_all_pages(
+                            kind.config_key(),
+                            host,
+                        );
+                    }
+                    cmd if (CTX_CMD_MOVE_PAGE_BASE
+                        ..CTX_CMD_MOVE_PAGE_BASE
+                            + crate::spatial_zones::pager::MAX_DESKTOP_PAGES as usize)
+                        .contains(&cmd) =>
+                    {
+                        let target_page = (cmd - CTX_CMD_MOVE_PAGE_BASE) as u8;
+                        let host = if w_host_hwnd != 0 {
+                            w_host_hwnd as usize
+                        } else {
+                            WIDGETS_HOST_HWND.with(|c| c.get()) as usize
+                        };
+                        crate::spatial_zones::DesktopPagerManager::move_widget_to_page(
+                            kind.config_key(),
+                            target_page,
+                            host,
+                        );
                     }
                     _ => {}
                 }
@@ -1404,31 +1509,31 @@ impl WidgetsManager {
             );
             let fold_cfg = cfg.spatial_fold_config();
 
-            // Pre-resolve global zero-overlap positions for all enabled built-in widgets against
-            // live non-widget obstacles (Bento boxes, tiles, custom widgets, system bars) plus
-            // already-placed sibling widgets in this sync pass.
-            let external_obstacles: Vec<DesktopObstacle> =
-                crate::desktop_layout::snapshot_obstacles(None)
-                    .into_iter()
-                    .filter(|o| o.kind != SurfaceKind::BuiltinWidget)
-                    .collect();
-            let mut sync_obstacles = external_obstacles;
-            let mut placed_widgets: Vec<DesktopObstacle> = Vec::with_capacity(enabled_kinds.len());
-            let mut planned: Vec<(WidgetKind, i32, i32, i32, i32)> =
+            let pages_enabled = cfg.desktop_pages.enabled;
+            let active_page = cfg.desktop_pages.clamped_active_page();
+            let mut placed_widgets: Vec<(DesktopObstacle, Option<u8>)> =
+                Vec::with_capacity(enabled_kinds.len());
+            let mut planned: Vec<(WidgetKind, i32, i32, i32, i32, u8, bool)> =
                 Vec::with_capacity(enabled_kinds.len());
             for (slot_idx, kind) in enabled_kinds.into_iter().enumerate() {
                 let key = kind.config_key();
+                let w_page = if pages_enabled {
+                    cfg.desktop_pages.widget_page(key)
+                } else {
+                    0
+                };
+                let w_pinned = pages_enabled && cfg.desktop_pages.is_widget_pinned(key);
+                let (min_w, min_h) = kind.min_logical_size();
+                let (max_w, max_h) = kind.max_logical_size();
                 let (lw, lh) = if let Some((aw, ah)) =
                     crate::desktop_layout::get_authoritative_widget_size(key)
                 {
-                    let (min_w, min_h) = kind.min_logical_size();
-                    let (max_w, max_h) = kind.max_logical_size();
                     (aw.clamp(min_w, max_w), ah.clamp(min_h, max_h))
                 } else {
                     kind.logical_size(&cfg.widgets)
                 };
-                let w = (lw * dx).round().max(96.0) as i32;
-                let h = (lh * dy).round().max(56.0) as i32;
+                let w = (lw * dx).round().max((min_w * dx).round()) as i32;
+                let h = (lh * dy).round().max((min_h * dy).round()) as i32;
                 let (cx, cy) = if let Some((ax, ay)) =
                     crate::desktop_layout::get_authoritative_widget_pos(key)
                 {
@@ -1444,12 +1549,22 @@ impl WidgetsManager {
                     || px_x > (work_r as f32 - 40.0 * dx)
                     || px_y > (work_b as f32 - 40.0 * dy);
                 let (x, y) = if invalid {
+                    let mut page_obstacles: Vec<DesktopObstacle> =
+                        crate::desktop_layout::snapshot_obstacles_for_page(None, w_page)
+                            .into_iter()
+                            .filter(|o| o.kind != SurfaceKind::BuiltinWidget)
+                            .collect();
+                    for (prev_obs, prev_page) in &placed_widgets {
+                        if prev_page.is_none() || *prev_page == Some(w_page) || w_pinned {
+                            page_obstacles.push(prev_obs.clone());
+                        }
+                    }
                     let (ax, ay) = compute_default_widget_position_with_obstacles(
                         slot_idx,
                         w,
                         h,
                         metrics,
-                        &sync_obstacles,
+                        &page_obstacles,
                     );
                     let lx = (ax as f32 / dx).round();
                     let ly = (ay as f32 / dy).round();
@@ -1471,17 +1586,24 @@ impl WidgetsManager {
                         kind: SurfaceKind::BuiltinWidget,
                         rect: RectF::new(x as f32, y as f32, w as f32, h as f32),
                     };
-                    sync_obstacles.push(obs.clone());
-                    placed_widgets.push(obs);
+                    let obs_page = if w_pinned { None } else { Some(w_page) };
+                    placed_widgets.push((obs, obs_page));
                 }
-                planned.push((kind, x, y, w, h));
+                planned.push((kind, x, y, w, h, w_page, w_pinned));
             }
-            crate::desktop_layout::replace_kind_obstacles(
+            crate::desktop_layout::replace_kind_obstacles_with_pages(
                 SurfaceKind::BuiltinWidget,
                 if visible { placed_widgets } else { Vec::new() },
             );
 
-            for (kind, x, y, w, h) in planned {
+            for (kind, x, y, w, h, w_page, w_pinned) in planned {
+                let w_visible = crate::spatial_zones::pager::effective_card_visibility(
+                    visible,
+                    w_page,
+                    active_page,
+                    w_pinned,
+                    pages_enabled,
+                );
                 let (pad_x, pad_y) = compute_widget_fold_padding(x, y, w, h, metrics, &fold_cfg);
                 let surf_x = x - pad_x;
                 let surf_y = y - pad_y;
@@ -1494,13 +1616,15 @@ impl WidgetsManager {
                     &fold_cfg,
                     metrics,
                     target_rect,
-                    visible,
+                    w_visible,
                 );
 
                 if let Some(mut inst) = existing_map.remove(&kind) {
                     inst.host_hwnd = WIDGETS_HOST_HWND.with(|c| c.get());
+                    let page_meta_changed =
+                        inst.page_index != w_page || inst.pinned_all_pages != w_pinned;
                     let radius_changed = inst.card_corner_radius != cfg.bento_card_corner_radius;
-                    if inst.sync_sig == sig && !radius_changed {
+                    if inst.sync_sig == sig && !radius_changed && !page_meta_changed {
                         next_active.push(inst);
                         continue;
                     }
@@ -1509,7 +1633,7 @@ impl WidgetsManager {
                     let rect_changed = inst.win_rect != target_rect
                         || inst.fold_pad_x != pad_x
                         || inst.fold_pad_y != pad_y;
-                    let vis_changed = inst.visible != visible;
+                    let vis_changed = inst.visible != w_visible;
                     inst.cfg = cfg.widgets.clone();
                     inst.metrics = *metrics;
                     inst.glass = glass.cloned();
@@ -1526,7 +1650,9 @@ impl WidgetsManager {
                         inst.backdrop_buf.clear();
                     }
                     inst.sync_sig = sig;
-                    inst.visible = visible;
+                    inst.visible = w_visible;
+                    inst.page_index = w_page;
+                    inst.pinned_all_pages = w_pinned;
                     inst.win_rect = target_rect;
                     inst.last_sig = 0;
 
@@ -1546,7 +1672,7 @@ impl WidgetsManager {
                         inst.state.note_edit.sync_external(&inst.state.note_text);
                     }
 
-                    if rect_changed {
+                    if rect_changed || (vis_changed && w_visible) {
                         let anchor = crate::desktop::resolve_above_desktop_anchor(inst.hwnd);
                         SetWindowPos(
                             inst.hwnd,
@@ -1558,11 +1684,12 @@ impl WidgetsManager {
                             SWP_NOACTIVATE,
                         );
                     }
-                    if !visible {
+                    if !w_visible {
                         inst.dragging = false;
                         inst.drag_moved = false;
                         inst.resizing = false;
                         inst.resize_hovered = false;
+                        inst.last_drag_move_at = None;
                         inst.widget_hovered = false;
                         inst.hover_pointer_active = false;
                         inst.hover_pointer_nx = 0.0;
@@ -1573,9 +1700,14 @@ impl WidgetsManager {
                         inst.set_smooth_active(false);
                         inst.set_canvas_drag_active(false);
                     }
-                    inst.present_glass();
+                    if w_visible {
+                        inst.present_glass();
+                    }
                     if vis_changed {
-                        ShowWindow(inst.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                        ShowWindow(
+                            inst.hwnd,
+                            if w_visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                        );
                     }
                     next_active.push(inst);
                     continue;
@@ -1635,6 +1767,7 @@ impl WidgetsManager {
                     resize_start_w: w as f32,
                     resize_start_h: h as f32,
                     resize_hovered: false,
+                    last_drag_move_at: None,
                     smooth_active: false,
                     canvas_drag_notified: false,
                     fold_cfg,
@@ -1663,7 +1796,9 @@ impl WidgetsManager {
                     last_h: 0,
                     card_corner_radius: cfg.bento_card_corner_radius,
                     sync_sig: sig,
-                    visible,
+                    visible: w_visible,
+                    page_index: w_page,
+                    pinned_all_pages: w_pinned,
                     win_rect: target_rect,
                 };
 
@@ -1685,13 +1820,20 @@ impl WidgetsManager {
                 let anchor = crate::desktop::resolve_above_desktop_anchor(hwnd);
                 // Position & Z-order while STILL HIDDEN, commit first DComp frame, THEN show — zero black flash.
                 SetWindowPos(hwnd, anchor, surf_x, surf_y, surf_w, surf_h, SWP_NOACTIVATE);
-                inst.present_glass();
-                ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                if w_visible {
+                    inst.present_glass();
+                }
+                ShowWindow(
+                    hwnd,
+                    if w_visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                );
                 next_active.push(inst);
             }
 
-            let has_spectrum = next_active.iter().any(|w| w.kind == WidgetKind::AudioSpectrum);
-            if has_spectrum && visible {
+            let has_spectrum = next_active
+                .iter()
+                .any(|w| w.kind == WidgetKind::AudioSpectrum && w.visible);
+            if has_spectrum {
                 audio_loopback::ensure_started();
             } else {
                 audio_loopback::stop();
@@ -1730,18 +1872,86 @@ impl WidgetsManager {
 
     #[allow(dead_code)]
     pub fn set_visible(visible: bool) {
-        let hwnds: Vec<HWND> = ACTIVE_WIDGETS.with(|cell| {
+        let pages_enabled = crate::spatial_zones::DesktopPagerManager::is_enabled();
+        let active_page = crate::spatial_zones::DesktopPagerManager::active_page();
+        Self::apply_active_page_visibility(active_page, pages_enabled, visible);
+    }
+
+    /// Collects non-pinned widget HWNDs & home surface origins on `page` for GPU slide transitions.
+    pub(crate) fn collect_page_slide_handles(
+        page: u8,
+    ) -> Vec<crate::spatial_zones::pager::SlideSurfaceHandle> {
+        ACTIVE_WIDGETS.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .map(|guard| {
+                    guard
+                        .iter()
+                        .filter(|w| !w.pinned_all_pages && w.page_index == page && !w.hwnd.is_null())
+                        .map(|w| crate::spatial_zones::pager::SlideSurfaceHandle {
+                            hwnd: w.hwnd,
+                            home_x: w.logical_x - w.fold_pad_x,
+                            home_y: w.logical_y - w.fold_pad_y,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Ensures widgets on `page` have fresh glass frames before sliding into view.
+    pub(crate) fn prepare_page_for_reveal(page: u8) {
+        ACTIVE_WIDGETS.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                for w in guard.iter_mut() {
+                    if !w.pinned_all_pages && w.page_index == page && !w.hwnd.is_null() {
+                        let sig = w
+                            .glass
+                            .as_ref()
+                            .map(|gl| w.current_backdrop_sig(gl))
+                            .unwrap_or(0);
+                        if w.backdrop_buf.is_empty()
+                            || sig != w.last_sig
+                            || w.last_fold_interactive
+                        {
+                            w.present_glass();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Applies exact page-scoped & pin-aware visibility across all active built-in widgets.
+    pub(crate) fn apply_active_page_visibility(
+        active_page: u8,
+        pages_enabled: bool,
+        overlays_visible: bool,
+    ) {
+        let mut spectrum_visible = false;
+        let actions: Vec<(HWND, bool)> = ACTIVE_WIDGETS.with(|cell| {
             cell.try_borrow_mut()
                 .ok()
                 .map(|mut g| {
                     let mut out = Vec::with_capacity(g.len());
                     for w in g.iter_mut() {
-                        w.visible = visible;
-                        if !visible {
+                        let target_vis = crate::spatial_zones::pager::effective_card_visibility(
+                            overlays_visible,
+                            w.page_index,
+                            active_page,
+                            w.pinned_all_pages,
+                            pages_enabled,
+                        );
+                        w.visible = target_vis;
+                        if target_vis && w.kind == WidgetKind::AudioSpectrum {
+                            spectrum_visible = true;
+                        }
+                        if !target_vis {
                             w.dragging = false;
                             w.drag_moved = false;
                             w.resizing = false;
                             w.resize_hovered = false;
+                            w.last_drag_move_at = None;
                             w.widget_hovered = false;
                             w.hover_pointer_active = false;
                             w.hover_pointer_nx = 0.0;
@@ -1765,17 +1975,25 @@ impl WidgetsManager {
                             }
                         }
                         if !w.hwnd.is_null() {
-                            out.push(w.hwnd);
+                            out.push((w.hwnd, target_vis));
                         }
                     }
                     out
                 })
                 .unwrap_or_default()
         });
-        for hwnd in hwnds {
-            unsafe {
-                ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        for (hwnd, show) in actions {
+            if show {
+                crate::desktop::ensure_window_above_desktop(hwnd);
             }
+            unsafe {
+                ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        if spectrum_visible {
+            audio_loopback::ensure_started();
+        } else {
+            audio_loopback::stop();
         }
     }
 
@@ -1840,6 +2058,7 @@ impl WidgetsManager {
                         w.drag_moved = false;
                         w.resizing = false;
                         w.resize_hovered = false;
+                        w.last_drag_move_at = None;
                         if had_capture {
                             w.disarm_drag_settle_timer();
                             w.set_smooth_active(false);
@@ -1938,6 +2157,7 @@ mod tests {
             resize_start_w: 268.0,
             resize_start_h: 248.0,
             resize_hovered: false,
+            last_drag_move_at: None,
             smooth_active: false,
             canvas_drag_notified: false,
             fold_cfg: SpatialFoldConfig::default(),
@@ -1967,6 +2187,8 @@ mod tests {
             card_corner_radius: 18,
             sync_sig: 0,
             visible: true,
+            page_index: 0,
+            pinned_all_pages: false,
             win_rect: (0, 0, 268, 248),
         }
     }
@@ -2367,33 +2589,62 @@ mod tests {
 
     #[test]
     fn snap_widget_resize_size_snaps_to_bento_grid_spans_and_clamps_by_dpi() {
-        let gap = crate::desktop_layout::current_magnetic_gap_px() as f32;
-        let (exp_3w, exp_2h) = crate::desktop_layout::grid_span_logical_size(3, 2, gap);
-        let (exp_2w, exp_1h) = crate::desktop_layout::grid_span_logical_size(2, 1, gap);
-        let (exp_8w, exp_6h) = crate::desktop_layout::grid_span_logical_size(8, 6, gap);
+        // 1.0× DPI 1px continuous scaling (no Bento grid span snapping)
+        let (w1, h1) = snap_widget_resize_size(WidgetKind::Clock, 233.4, 157.6, 1.0, 1.0);
+        assert!((w1 - 233.0).abs() < 1e-4 && (h1 - 158.0).abs() < 1e-4);
 
-        // 1.0× DPI snapping to Bento spans (3×2 -> 224×146 @ gap=10)
-        let (w1, h1) = snap_widget_resize_size(WidgetKind::Clock, exp_3w + 8.0, exp_2h - 6.0, 1.0, 1.0);
-        assert!((w1 - exp_3w).abs() < 1e-4 && (h1 - exp_2h).abs() < 1e-4);
+        // Clamping below min_logical_size() and above max_logical_size() across all 12 kinds
+        for kind in WidgetKind::ALL {
+            let (min_w, min_h) = kind.min_logical_size();
+            let (max_w, max_h) = kind.max_logical_size();
+            let (lo_w, lo_h) = snap_widget_resize_size(kind, 40.0, 10.0, 1.0, 1.0);
+            assert!((lo_w - min_w).abs() < 1e-4 && (lo_h - min_h).abs() < 1e-4);
+            let (hi_w, hi_h) = snap_widget_resize_size(kind, 3000.0, 3000.0, 1.0, 1.0);
+            assert!((hi_w - max_w).abs() < 1e-4 && (hi_h - max_h).abs() < 1e-4);
+        }
 
-        // Clamping below min (2×1) & above max (8×6)
-        let (lo_w, lo_h) = snap_widget_resize_size(WidgetKind::Clock, 40.0, 10.0, 1.0, 1.0);
-        assert!((lo_w - exp_2w).abs() < 1e-4 && (lo_h - exp_1h).abs() < 1e-4);
-        let (hi_w, hi_h) = snap_widget_resize_size(WidgetKind::Clock, 2000.0, 2000.0, 1.0, 1.0);
-        assert!((hi_w - exp_8w).abs() < 1e-4 && (hi_h - exp_6h).abs() < 1e-4);
+        // Raised anti-clipping minimum sizes
+        assert!(WidgetKind::Calendar.min_logical_size().1 >= 124.0);
+        assert!(WidgetKind::Almanac.min_logical_size().1 >= 104.0);
+        assert!(WidgetKind::Media.min_logical_size().1 >= 80.0);
+        assert!(WidgetKind::Pomodoro.min_logical_size().1 >= 96.0);
+        assert!(WidgetKind::Countdown.min_logical_size().1 >= 72.0);
+        assert!(WidgetKind::Perf.min_logical_size().0 >= 140.0);
 
-        // 1.5× DPI snapping to Bento 4×2 span (302×146 @ 1.5× = 453×219)
-        let (exp_4w, exp_2h_m) = crate::desktop_layout::grid_span_logical_size(4, 2, gap);
+        // 1.5× DPI 1px logical continuous scaling & DPI-aware clamping
         let (w15, h15) = snap_widget_resize_size(
             WidgetKind::Media,
-            exp_4w * 1.5 + 5.0,
-            exp_2h_m * 1.5 - 4.0,
+            233.0 * 1.5 + 0.2,
+            157.0 * 1.5 - 0.2,
             1.5,
             1.5,
         );
+        assert!((w15 - 233.0 * 1.5).abs() < 1e-3 && (h15 - 157.0 * 1.5).abs() < 1e-3);
+        let (min_mw, min_mh) = WidgetKind::Media.min_logical_size();
+        let (lo15_w, lo15_h) = snap_widget_resize_size(WidgetKind::Media, 50.0, 30.0, 1.5, 1.5);
+        assert!((lo15_w - min_mw * 1.5).abs() < 1e-3 && (lo15_h - min_mh * 1.5).abs() < 1e-3);
+
+        // Live spatial update (0° -> 10° -> 0°) recomputes fold_pad_x/y immediately
+        let mut w = make_headless_widget(WidgetKind::Clock);
+        w.metrics.work_left = 0;
+        w.metrics.work_top = 0;
+        w.metrics.work_w = 1920;
+        w.metrics.work_h = 1040;
+        w.logical_x = 40;
+        w.logical_y = 80;
+        w.logical_w = 268;
+        w.logical_h = 160;
+        w.fold_cfg.enabled = true;
+        w.fold_cfg.max_angle_deg = 0.0;
+        w.fold_pad_x = 0;
+        w.fold_pad_y = 0;
+        w.apply_live_spatial_update(&crate::ipc::LiveSpatialUpdate::MaxAngle(10.0));
         assert!(
-            (w15 - exp_4w * 1.5).abs() < 1e-3 && (h15 - exp_2h_m * 1.5).abs() < 1e-3
+            w.fold_pad_x > 0 || w.fold_pad_y > 0,
+            "live MaxAngle 0 -> 10 must expand widget fold_pad_x/y"
         );
+        w.apply_live_spatial_update(&crate::ipc::LiveSpatialUpdate::MaxAngle(0.0));
+        assert_eq!((w.fold_pad_x, w.fold_pad_y), (0, 0));
     }
 
     #[test]

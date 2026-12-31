@@ -910,6 +910,7 @@ pub fn default_wing_zones() -> Vec<ZoneModel> {
 fn build_default_root() -> Map<String, Value> {
     let mut root = Map::new();
     root.insert("ShowDesktopZoneFrames".to_string(), Value::Bool(true));
+    root.insert("AutoAdaptLayout".to_string(), Value::Bool(true));
     root.insert(
         "GlobalSkin".to_string(),
         Value::String("liquid".to_string()),

@@ -10,7 +10,7 @@ use super::*;
 ///   even when positioned directly over bright application titlebars.
 #[inline]
 pub(super) fn island_glass_is_popup(mode: IslandMode) -> bool {
-    matches!(mode, IslandMode::Alert | IslandMode::Expanded)
+    matches!(mode, IslandMode::Alert | IslandMode::Expanded | IslandMode::Shelf)
 }
 
 /// Applies a skin-aware translucent optical mist onto the Expanded Island glass plate so
@@ -249,9 +249,17 @@ impl IslandInner {
             crate::glass::use_passthrough_glass(false, skin_code),
         );
         let skin = GlassSkin::from_code(skin_code);
-        let rim = resolve_island_prismatic_rim(skin, self.prismatic_rim_intensity);
+        let now = Instant::now();
+        let base_rim = resolve_island_prismatic_rim(skin, self.prismatic_rim_intensity);
+        let rim = if self.mode == IslandMode::Shelf {
+            shelf::resolve_shelf_prismatic_rim(base_rim, &self.shelf, now)
+        } else {
+            base_rim
+        };
         let rim_key = (rim.intensity * 1000.0).round() as i32;
-        let use_live_backdrop = (self.mode == IslandMode::Alert || self.todo_input_focused)
+        let use_live_backdrop = (self.mode == IslandMode::Alert
+            || self.mode == IslandMode::Shelf
+            || self.todo_input_focused)
             && self.alert_live_backdrop.is_some();
         let active_alert_gen = if use_live_backdrop {
             self.alert_backdrop_gen
@@ -348,7 +356,7 @@ impl IslandInner {
                 )
             };
             if rendered {
-                if self.mode == IslandMode::Expanded {
+                if matches!(self.mode, IslandMode::Expanded | IslandMode::Shelf) {
                     apply_expanded_readability_veil(&mut self.backdrop_buf[..needed], w, h, skin_code);
                 }
                 if !self.morphing && self.backdrop_buf.len() > needed {
@@ -451,13 +459,18 @@ impl IslandInner {
                     } else {
                         ("DeskPilot 灵动岛 · 点击展开".to_string(), 26.0 * dpi)
                     };
+                let track_right = if self.cfg.shelf_enabled && !self.shelf.is_empty() {
+                    shelf::append_collapsed_shelf_badge(&mut prims, fw, fh, dpi, self.shelf.len())
+                } else {
+                    (fw - 72.0 * dpi).max(40.0)
+                };
                 push_desktop_glass_text(
                     &mut prims,
                     OverlayRichText {
                         text: track,
                         left: track_left,
                         top: 0.0,
-                        right: (fw - 72.0 * dpi).max(40.0),
+                        right: track_right,
                         bottom: fh,
                         font_size: 11.8 * dpi,
                         bold: true,
@@ -608,17 +621,23 @@ impl IslandInner {
                 let c0_l = cols.col_x[0];
                 let c0_r = c0_l + cols.col_w[0] - 12.0 * dpi;
                 let btn_gap = 5.0 * dpi;
-                let quick_items = [
+                let quick_items: [(&str, ExpandedHitTarget); 4] = [
                     ("✦", ExpandedHitTarget::OpenConsole),
                     ("📁", ExpandedHitTarget::OpenDownloads),
                     ("⚙", ExpandedHitTarget::OpenSettings),
+                    ("📎", ExpandedHitTarget::OpenShelf),
                 ];
-                for (i, (g, target)) in quick_items.iter().enumerate() {
+                let quick_len = if self.cfg.shelf_enabled { 4 } else { 3 };
+                for (i, (g, target)) in quick_items[..quick_len].iter().enumerate() {
                     let bx = c0_l + (i as f32) * (btn_sz + btn_gap);
                     let hovered = self.hover_target.as_ref() == Some(target);
                     let pressed = self.pressed_target.as_ref() == Some(target);
-                    let (fill_argb, border_argb, border_width, glyph_scale) =
+                    let (mut fill_argb, mut border_argb, border_width, glyph_scale) =
                         resolve_island_button_style(hovered, pressed);
+                    if *target == ExpandedHitTarget::OpenShelf && !self.shelf.is_empty() && !pressed {
+                        fill_argb = if hovered { 0x5238_BDF8 } else { 0x3A38_BDF8 };
+                        border_argb = 0x9A7D_D3FC;
+                    }
                     prims.push(OverlayPrimitive::RoundedRect(OverlayRoundedRect {
                         left: bx,
                         top: cols.pad_y,
@@ -1529,6 +1548,19 @@ impl IslandInner {
                     dpi,
                 );
                 adapt_ring_gauge_texts(&mut prims, gauge_start, DESKTOP_WHITE_PALETTE, dpi);
+            }
+            IslandMode::Shelf => {
+                shelf::render_shelf_primitives(
+                    &mut prims,
+                    fw,
+                    fh,
+                    radius,
+                    dpi,
+                    &self.shelf,
+                    self.shelf_hover_target,
+                    self.shelf_pressed_target,
+                    now,
+                );
             }
         }
 

@@ -24,7 +24,7 @@ use windows_numerics::Matrix4x4;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, KillTimer, SetTimer, WM_APP,
+    DestroyWindow, KillTimer, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos, WM_APP,
 };
 
 use crate::config::{
@@ -150,6 +150,8 @@ pub const CTX_CMD_REFRESH: usize = 8102;
 pub const CTX_CMD_TOGGLE_EDIT: usize = 8103;
 pub const CTX_CMD_RESET_SIZE: usize = 8104;
 pub const CTX_CMD_HIDE: usize = 8109;
+pub const CTX_CMD_MOVE_PAGE_BASE: usize = 8120;
+pub const CTX_CMD_TOGGLE_PIN_ALL_PAGES: usize = 8130;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetBreakpoint {
@@ -320,18 +322,18 @@ impl WidgetKind {
 
     pub fn min_logical_size(self) -> (f32, f32) {
         match self {
-            Self::Clock => (108.0, 56.0),
-            Self::Pomodoro => (120.0, 76.0),
-            Self::Countdown => (112.0, 60.0),
-            Self::QuickNote => (120.0, 72.0),
-            Self::AudioSpectrum => (108.0, 56.0),
-            Self::Media => (132.0, 64.0),
-            Self::Calendar => (136.0, 84.0),
-            Self::Weather => (116.0, 64.0),
-            Self::Todo => (128.0, 76.0),
-            Self::Almanac => (124.0, 76.0),
-            Self::Perf => (124.0, 68.0),
-            Self::Photo => (96.0, 64.0),
+            Self::Clock => (120.0, 64.0),
+            Self::Pomodoro => (136.0, 104.0),
+            Self::Countdown => (128.0, 76.0),
+            Self::QuickNote => (136.0, 84.0),
+            Self::AudioSpectrum => (120.0, 56.0),
+            Self::Media => (148.0, 84.0),
+            Self::Calendar => (156.0, 132.0),
+            Self::Weather => (132.0, 72.0),
+            Self::Todo => (148.0, 96.0),
+            Self::Almanac => (148.0, 108.0),
+            Self::Perf => (148.0, 72.0),
+            Self::Photo => (112.0, 76.0),
         }
     }
 
@@ -365,9 +367,10 @@ impl WidgetKind {
                 if is_legacy_default {
                     grid_span_logical_size(4, 2, gap)
                 } else {
+                    let (min_w, min_h) = self.min_logical_size();
                     (
-                        cfg.note_width.clamp(120.0, 1920.0) as f32,
-                        cfg.note_height.clamp(72.0, 1200.0) as f32,
+                        cfg.note_width.clamp(min_w as f64, 1920.0) as f32,
+                        cfg.note_height.clamp(min_h as f64, 1200.0) as f32,
                     )
                 }
             }
@@ -379,9 +382,10 @@ impl WidgetKind {
                 if is_legacy_default {
                     grid_span_logical_size(4, 1, gap)
                 } else {
+                    let (min_w, min_h) = self.min_logical_size();
                     (
-                        cfg.spectrum_width.clamp(108.0, 1920.0) as f32,
-                        cfg.spectrum_height.clamp(56.0, 1200.0) as f32,
+                        cfg.spectrum_width.clamp(min_w as f64, 1920.0) as f32,
+                        cfg.spectrum_height.clamp(min_h as f64, 1200.0) as f32,
                     )
                 }
             }
@@ -389,17 +393,18 @@ impl WidgetKind {
     }
 
     pub fn logical_size(self, cfg: &DesktopWidgetsConfig) -> (f32, f32) {
+        let (min_w, min_h) = self.min_logical_size();
+        let (max_w, max_h) = self.max_logical_size();
         if let Some(custom) = cfg.custom_sizes.get(self.config_key()) {
             if custom.width > 0 && custom.height > 0 {
-                let (min_w, min_h) = self.min_logical_size();
-                let (max_w, max_h) = self.max_logical_size();
                 return (
                     (custom.width as f32).clamp(min_w, max_w),
                     (custom.height as f32).clamp(min_h, max_h),
                 );
             }
         }
-        self.default_logical_size(cfg)
+        let (def_w, def_h) = self.default_logical_size(cfg);
+        (def_w.clamp(min_w, max_w), def_h.clamp(min_h, max_h))
     }
 
     pub fn tick_interval_ms(self) -> u32 {
@@ -630,6 +635,7 @@ pub struct WidgetInstance {
     pub resize_start_w: f32,
     pub resize_start_h: f32,
     pub resize_hovered: bool,
+    pub last_drag_move_at: Option<Instant>,
     pub smooth_active: bool,
     pub canvas_drag_notified: bool,
     pub fold_cfg: SpatialFoldConfig,
@@ -659,6 +665,8 @@ pub struct WidgetInstance {
     pub card_corner_radius: i32,
     pub sync_sig: u64,
     pub visible: bool,
+    pub page_index: u8,
+    pub pinned_all_pages: bool,
     pub win_rect: (i32, i32, i32, i32),
 }
 
@@ -871,10 +879,48 @@ impl WidgetInstance {
         if !pose_changed && !rim_changed {
             return;
         }
+        let mut pad_changed = false;
+        if pose_changed {
+            let (new_pad_x, new_pad_y) = if self.dragging {
+                compute_max_widget_fold_padding(
+                    self.logical_w,
+                    self.logical_h,
+                    &self.metrics,
+                    &self.fold_cfg,
+                )
+            } else {
+                compute_widget_fold_padding(
+                    self.logical_x,
+                    self.logical_y,
+                    self.logical_w,
+                    self.logical_h,
+                    &self.metrics,
+                    &self.fold_cfg,
+                )
+            };
+            if new_pad_x != self.fold_pad_x || new_pad_y != self.fold_pad_y {
+                self.fold_pad_x = new_pad_x;
+                self.fold_pad_y = new_pad_y;
+                pad_changed = true;
+                if !self.hwnd.is_null() {
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            null_mut(),
+                            self.logical_x - new_pad_x,
+                            self.logical_y - new_pad_y,
+                            self.logical_w + new_pad_x * 2,
+                            self.logical_h + new_pad_y * 2,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
         if !self.visible || self.hwnd.is_null() || self.dcomp_host.is_null() {
             return;
         }
-        if rim_changed {
+        if rim_changed || pad_changed {
             self.present_glass();
             return;
         }
@@ -1175,6 +1221,7 @@ impl WidgetInstance {
         self.drag_moved = false;
         self.resizing = false;
         self.resize_hovered = false;
+        self.last_drag_move_at = None;
         self.widget_hovered = false;
         self.hover_pointer_active = false;
         self.hover_pointer_nx = 0.0;
@@ -1746,27 +1793,13 @@ pub fn snap_widget_resize_size(
 ) -> (f32, f32) {
     let dx = if dpi_x > 0.1 { dpi_x } else { 1.0 };
     let dy = if dpi_y > 0.1 { dpi_y } else { 1.0 };
-    let gap = crate::desktop_layout::current_magnetic_gap_px() as f32;
-    let clamped_gap = if gap.is_finite() {
-        gap.clamp(4.0, 24.0)
-    } else {
-        crate::desktop_layout::MAGNETIC_SEAM_GAP_PX
-    };
-    let step = crate::desktop_layout::SURFACE_CELL_LOGICAL_PX + clamped_gap;
-    let (min_w, min_h) = kind.min_logical_size();
-    let min_cols = (((min_w + clamped_gap) / step).round() as u32).clamp(2, 8);
-    let min_rows = (((min_h + clamped_gap) / step).round() as u32).clamp(1, 6);
-    crate::desktop_layout::snap_size_to_grid_span(
-        raw_w,
-        raw_h,
-        min_cols,
-        min_rows,
-        8,
-        6,
-        clamped_gap,
-        dx,
-        dy,
-    )
+    let (min_lw, min_lh) = kind.min_logical_size();
+    let (max_lw, max_lh) = kind.max_logical_size();
+    let safe_w = if raw_w.is_finite() { raw_w } else { min_lw * dx };
+    let safe_h = if raw_h.is_finite() { raw_h } else { min_lh * dy };
+    let lw = (safe_w / dx).round().clamp(min_lw, max_lw);
+    let lh = (safe_h / dy).round().clamp(min_lh, max_lh);
+    (lw * dx, lh * dy)
 }
 
 pub fn compute_default_widget_position_with_obstacles(

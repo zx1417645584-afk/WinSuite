@@ -716,6 +716,13 @@ impl DesktopBentoGrid {
         count
     }
 
+    pub(crate) fn free_count_in_cols(&self, col_start: i32, col_end: i32) -> i32 {
+        let c0 = col_start.clamp(0, self.total_cols);
+        let c1 = col_end.clamp(c0, self.total_cols);
+        let total = (c1 - c0) * self.max_rows;
+        (total - self.occupied_count_in_cols(c0, c1)).max(0)
+    }
+
     pub(crate) fn find_nearest_free_in_range(
         &self,
         pref_col: i32,
@@ -848,25 +855,38 @@ pub fn compute_card_icon_grid_layout(
     dpi_y: f32,
     is_strip: bool,
 ) -> CardIconGridMetrics {
-    let _ = body_h;
     let eff_icon = eff_icon_px.clamp(22, 52) as f32;
     let safe_font = if label_font_pt.is_finite() {
         label_font_pt.clamp(8.0, 14.0)
     } else {
         10.0
     };
-    let label_font_px = if is_strip {
+    let mut label_font_px = if is_strip {
         (safe_font - 0.5).max(7.5) * dpi_y
     } else {
         safe_font * dpi_y
     };
-    let label_reserve = (safe_font * 1.40 + 8.0) * dpi_y;
+    let mut label_reserve = (safe_font * 1.40 + 8.0) * dpi_y;
     let bound_cell = compute_surface_cell_logical_px(eff_icon as i32);
     let min_slot_w = (bound_cell - 5.5).max(eff_icon + 18.0) * dpi_x;
     let cols = ((body_w.max(1.0) / min_slot_w.max(1.0)).floor() as i32).max(1);
     let cell_w = (body_w.max(1.0) / cols as f32).max(24.0 * dpi_x);
-    let icon_draw = (eff_icon * dpi_x).min((cell_w - 6.0 * dpi_x).max(18.0 * dpi_x));
-    let row_h = eff_icon * dpi_y + label_reserve + 6.0 * dpi_y;
+    let mut icon_draw = (eff_icon * dpi_x).min((cell_w - 6.0 * dpi_x).max(18.0 * dpi_x));
+    let mut row_h = eff_icon * dpi_y + label_reserve + 6.0 * dpi_y;
+    // Dynamically compact icon + label reserve when card body height is tighter than 1 full row
+    // (e.g. manual 4x1 strip or ultra-short display) so PushClip never clips bottom text.
+    if body_h > 1.0 && row_h > body_h {
+        label_font_px = label_font_px.min(8.5 * dpi_y).max(7.2 * dpi_y);
+        label_reserve =
+            (label_font_px * 1.25 + 2.0 * dpi_y).min((body_h * 0.42).max(10.0 * dpi_y));
+        let max_icon_h = (body_h - label_reserve - 5.0 * dpi_y).max(14.0 * dpi_y);
+        icon_draw = icon_draw
+            .min(max_icon_h)
+            .max(14.0 * dpi_x.min(dpi_y));
+        row_h = (icon_draw + label_reserve + 5.0 * dpi_y)
+            .min(body_h)
+            .max(20.0 * dpi_y);
+    }
     CardIconGridMetrics {
         cols,
         cell_w,
@@ -896,7 +916,8 @@ pub fn apply_card_inner_layout_metrics(
         return;
     }
 
-    let is_strip = layout.view_mode == BentoViewMode::Icons && layout.bento_rows == 1;
+    let is_strip = (layout.view_mode == BentoViewMode::Icons && layout.bento_rows == 1)
+        || layout.logical_h < (92.0 * dpi_y).round() as i32;
     let is_vcol = layout.view_mode == BentoViewMode::Icons && layout.bento_cols == 1;
 
     layout.header_h = if !show_header {
@@ -953,13 +974,12 @@ pub(crate) fn build_compact_layout_from_spec(
     let raw_y = grid.usable_top + spec.row * step_y;
     let logical_w = (spec.cols * grid.cell_w + (spec.cols - 1).max(0) * grid.gap_x).max(grid.cell_w);
     let raw_h = (spec.rows * grid.cell_h + (spec.rows - 1).max(0) * grid.gap_y).max(grid.cell_h);
-    let avail_h = (grid.usable_bottom - grid.usable_top).max(grid.cell_h);
     // Never shift `logical_y` upward over cards in earlier rows when a spec exceeds `usable_bottom`;
     // anchor at `raw_y` (clamped inside usable band) and trim height cleanly to stay within bounds.
     let max_y = (grid.usable_bottom - grid.cell_h).max(grid.usable_top);
     let logical_y = raw_y.clamp(grid.usable_top, max_y);
-    let max_h_below = (grid.usable_bottom - logical_y).max(grid.cell_h.min(avail_h));
-    let logical_h = raw_h.min(max_h_below);
+    let max_h_below = (grid.usable_bottom - logical_y).max(1);
+    let logical_h = raw_h.min(max_h_below).max(1);
 
     let mut layout = CompactZoneLayout {
         logical_x,
@@ -1303,7 +1323,7 @@ pub fn compute_bento_layout_with_obstacles(
         let has_explicit_bento_meta = z.bento_cols > 0 || !z.bento_wing.trim().is_empty();
         if z.custom_position && z.bento_cols > 0 {
             pass2_manual_indices.push(idx);
-        } else if is_manual_group || has_explicit_bento_meta {
+        } else if is_manual_group || has_explicit_bento_meta || !cfg.auto_adapt_layout {
             pass2_auto_indices.push(idx);
         } else {
             pass3_indices.push(idx);
@@ -1313,7 +1333,7 @@ pub fn compute_bento_layout_with_obstacles(
     pass2_indices.extend(pass2_manual_indices);
     pass2_indices.extend(pass2_auto_indices);
 
-    // Pass 2: ManualGroup or zones with explicit Bento layout/resize metadata
+    // Pass 2: ManualGroup, explicit Bento metadata, or preserved saved positions (`!auto_adapt_layout`)
     for idx in pass2_indices {
         let z = &zones[idx];
         let stats = stats_for_zone(z);
@@ -1336,19 +1356,23 @@ pub fn compute_bento_layout_with_obstacles(
             let (c, r) = snap_bento_resize_shape(z.cols.clamp(2, max_c) as f32, z.rows.clamp(1, max_r) as f32, false);
             (c.clamp(1, max_c), r.clamp(1, max_r))
         } else {
-            (BENTO_WING_COLS.min(max_c), z.rows.clamp(1, 3).min(max_r))
+            (BENTO_WING_COLS.min(max_c), z.rows.clamp(2, 3).min(max_r))
         };
         rows = rows.min(max_r);
 
-        let left_cnt = occ.occupied_count_in_cols(0, BENTO_WING_COLS);
-        let right_cnt = occ.occupied_count_in_cols(right_start, grid.total_cols);
-        let mut pref_wing = infer_preferred_wing(z, metrics).unwrap_or_else(|| {
-            if left_cnt <= right_cnt {
-                ZoneWing::Left
-            } else {
-                ZoneWing::Right
-            }
-        });
+        let left_free = occ.free_count_in_cols(0, BENTO_WING_COLS);
+        let right_free = occ.free_count_in_cols(right_start, grid.total_cols);
+        let mut pref_wing = if !cfg.auto_adapt_layout && z.bento_wing.trim().is_empty() {
+            infer_preferred_wing(z, metrics).unwrap_or(ZoneWing::Free)
+        } else {
+            infer_preferred_wing(z, metrics).unwrap_or_else(|| {
+                if left_free >= right_free {
+                    ZoneWing::Left
+                } else {
+                    ZoneWing::Right
+                }
+            })
+        };
         let orig_wing = pref_wing;
         if cols > BENTO_WING_COLS {
             pref_wing = ZoneWing::Free;
@@ -1389,23 +1413,41 @@ pub fn compute_bento_layout_with_obstacles(
             z.start_row.clamp(0, (grid.max_rows - rows).max(0))
         };
 
-        // Explicit user-dragged / manually positioned cards unconditionally lock to their saved
-        // `(wing, col, row)` (clamped only to work-area grid bounds) — never bounced across the
-        // desktop by 1px external-obstacle margin inflation.
+        // Explicit user-dragged / manually positioned cards lock to their saved `(wing, col, row)`
+        // unless doing so collides with `SystemReserved` or genuinely overlaps a widget (e.g. Calendar),
+        // in which case they safely relocate via `place_zone_rect` while still tolerating <= 4px graze.
         let (wing, col, row) = if z.custom_position && z.bento_cols > 0 {
-            let (locked_wing, locked_col) = match pref_wing {
-                ZoneWing::Free => (ZoneWing::Free, pref_gc),
-                ZoneWing::Right => (
-                    ZoneWing::Right,
-                    (pref_gc - right_start).clamp(0, (BENTO_WING_COLS - cols).max(0)),
-                ),
-                ZoneWing::Left | ZoneWing::Center => (
-                    ZoneWing::Left,
-                    pref_gc.clamp(0, (BENTO_WING_COLS - cols).max(0)),
-                ),
-            };
-            occ.occupy(pref_gc, pref_row, cols, rows);
-            (locked_wing, locked_col, pref_row)
+            let cand_rect = grid.cell_rect(pref_gc, pref_row, cols, rows);
+            let hits_external =
+                rect_collides_external_obstacles(cand_rect, external_obstacles, avg_dpi, false);
+            if !hits_external {
+                let (locked_wing, locked_col) = match pref_wing {
+                    ZoneWing::Free => (ZoneWing::Free, pref_gc),
+                    ZoneWing::Right => (
+                        ZoneWing::Right,
+                        (pref_gc - right_start).clamp(0, (BENTO_WING_COLS - cols).max(0)),
+                    ),
+                    ZoneWing::Left | ZoneWing::Center => (
+                        ZoneWing::Left,
+                        pref_gc.clamp(0, (BENTO_WING_COLS - cols).max(0)),
+                    ),
+                };
+                occ.occupy(pref_gc, pref_row, cols, rows);
+                (locked_wing, locked_col, pref_row)
+            } else {
+                let Some(pos) = place_zone_rect(
+                    &mut occ,
+                    &grid,
+                    pref_wing,
+                    Some((pref_gc, pref_row)),
+                    &mut cols,
+                    &mut rows,
+                    2,
+                ) else {
+                    continue;
+                };
+                pos
+            }
         } else {
             let Some(pos) = place_zone_rect(
                 &mut occ,
@@ -1449,8 +1491,10 @@ pub fn compute_bento_layout_with_obstacles(
         });
     }
 
-    // Pass 3: Golden Smart Auto-Arranger for remaining AutoGroup zones
-    let pass3_min_outer_rows = if pass3_indices.len() <= 8 { 1 } else { 2 };
+    // Pass 3: Golden Smart Auto-Arranger for remaining AutoGroup zones.
+    // Always enforce at least 2 outer rows so cards with headers never squash into 4x1 (68*dpi)
+    // and truncate labels under PushClip.
+    let pass3_min_outer_rows = 2;
     // Under compact vertical budgets (e.g. 1080p @ 150% DPI with Dock enabled, max_rows <= 8),
     // converge large auto-arranged zones from 4×3 to 4×2 (cards support smooth internal scroll)
     // so 5 default zones + right-wing widgets fit cleanly inside the dual outer wings.
@@ -1459,27 +1503,31 @@ pub fn compute_bento_layout_with_obstacles(
         let z = &zones[idx];
         let stats = stats_for_zone(z);
         let doc_heavy = is_doc_heavy_zone(z, stats);
-        let (mut cols, mut rows, golden_mode) = if stats.item_count <= 4 {
-            (4, 1, BentoViewMode::Icons)
-        } else if stats.item_count <= 8 || compact_vertical_budget {
+        let (mut cols, mut rows, golden_mode) = if stats.item_count <= 8 || compact_vertical_budget {
             (4, 2, BentoViewMode::Grid)
         } else {
             (4, 3, BentoViewMode::Grid)
         };
         rows = rows.min(grid.max_rows.max(1));
 
-        let left_cnt = occ.occupied_count_in_cols(0, BENTO_WING_COLS);
-        let right_cnt = occ.occupied_count_in_cols(right_start, grid.total_cols);
-        let pref_wing = match infer_preferred_wing(z, metrics) {
-            Some(ZoneWing::Left) if left_cnt <= right_cnt + 12 => ZoneWing::Left,
-            Some(ZoneWing::Right) if right_cnt <= left_cnt + 12 => ZoneWing::Right,
-            _ => {
-                if left_cnt <= right_cnt {
-                    ZoneWing::Left
-                } else {
-                    ZoneWing::Right
-                }
-            }
+        // Balance strictly by actual remaining free wing capacity (after deducting Calendar/widgets
+        // and already-placed cards), eliminating legacy `StartCol=0/19/21` single-side bias.
+        let left_free = occ.free_count_in_cols(0, BENTO_WING_COLS);
+        let right_free = occ.free_count_in_cols(right_start, grid.total_cols);
+        let left_can_fit = occ.find_top_free_in_range(cols, rows, 0, BENTO_WING_COLS).is_some();
+        let right_can_fit = occ
+            .find_top_free_in_range(cols, rows, right_start, grid.total_cols)
+            .is_some();
+        let pref_wing = if left_can_fit && !right_can_fit {
+            ZoneWing::Left
+        } else if right_can_fit && !left_can_fit {
+            ZoneWing::Right
+        } else if left_free > right_free {
+            ZoneWing::Left
+        } else if right_free > left_free {
+            ZoneWing::Right
+        } else {
+            infer_preferred_wing(z, metrics).unwrap_or(ZoneWing::Left)
         };
 
         let Some((wing, col, row)) = place_zone_rect(
@@ -1533,7 +1581,7 @@ pub fn compute_bento_layout_with_obstacles(
         });
     }
 
-    enforce_zero_overlap_postpass(&mut placed, &grid, &mut occ, cfg, zones);
+    enforce_zero_overlap_postpass(&mut placed, &grid, &mut occ, cfg, zones, external_obstacles);
 
     (grid, placed)
 }
@@ -1544,6 +1592,56 @@ pub(crate) fn compact_layouts_overlap(a: &CompactZoneLayout, b: &CompactZoneLayo
         && a.logical_x + a.logical_w > b.logical_x
         && a.logical_y < b.logical_y + b.logical_h
         && a.logical_y + a.logical_h > b.logical_y
+}
+
+fn rect_collides_external_obstacles(
+    rect: RectF,
+    external_obstacles: &[DesktopObstacle],
+    dpi: f32,
+    strict_margin: bool,
+) -> bool {
+    if external_obstacles.is_empty() {
+        return false;
+    }
+    let sys_gap = if strict_margin { 4.0 * dpi } else { 2.0 * dpi };
+    let widget_gap = 6.0 * dpi;
+    let graze_tol = 4.0 * dpi;
+    for obs in external_obstacles {
+        match obs.kind {
+            SurfaceKind::SystemReserved => {
+                if rect.intersects_with_gap(obs.rect, sys_gap) {
+                    return true;
+                }
+            }
+            SurfaceKind::BuiltinWidget | SurfaceKind::CustomWidget => {
+                if strict_margin {
+                    if rect.intersects_with_gap(obs.rect, widget_gap) {
+                        return true;
+                    }
+                } else {
+                    let ix =
+                        (rect.right().min(obs.rect.right()) - rect.x.max(obs.rect.x)).max(0.0);
+                    let iy =
+                        (rect.bottom().min(obs.rect.bottom()) - rect.y.max(obs.rect.y)).max(0.0);
+                    if ix > graze_tol && iy > graze_tol {
+                        return true;
+                    }
+                }
+            }
+            SurfaceKind::SpatialZone | SurfaceKind::SingleTile => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn layout_to_rect(l: &CompactZoneLayout) -> RectF {
+    RectF::new(
+        l.logical_x as f32,
+        l.logical_y as f32,
+        l.logical_w as f32,
+        l.logical_h as f32,
+    )
 }
 
 fn has_any_card_overlap(placed: &[BentoPlacedItem]) -> bool {
@@ -1558,15 +1656,35 @@ fn has_any_card_overlap(placed: &[BentoPlacedItem]) -> bool {
 }
 
 /// Deterministic post-pass invariant guard guaranteeing strictly zero pixel-space overlap
-/// across every pair of resolved Bento cards before any window is created or moved.
+/// across every pair of resolved Bento cards AND all `external_obstacles` before any window
+/// is created or moved.
 fn enforce_zero_overlap_postpass(
     placed: &mut Vec<BentoPlacedItem>,
     grid: &BentoGridMetrics,
     occ: &mut DesktopBentoGrid,
     cfg: &HostConfig,
     zones: &[ZoneConfig],
+    external_obstacles: &[DesktopObstacle],
 ) {
-    if placed.len() <= 1 || !has_any_card_overlap(placed) {
+    let dpi = 0.5 * (grid.dpi_x + grid.dpi_y);
+    let is_manual_locked = |it: &BentoPlacedItem| -> bool {
+        match it.source {
+            BentoCardSource::SingleTile(_) => true,
+            BentoCardSource::Zone(zidx) => zones.get(zidx).is_some_and(|z| {
+                (z.free_x.is_some() && z.free_y.is_some())
+                    || (z.custom_position && z.bento_cols > 0)
+            }),
+        }
+    };
+    let has_ext_collision = placed.iter().any(|it| {
+        rect_collides_external_obstacles(
+            layout_to_rect(&it.layout),
+            external_obstacles,
+            dpi,
+            !is_manual_locked(it),
+        )
+    });
+    if !has_ext_collision && (placed.len() <= 1 || !has_any_card_overlap(placed)) {
         return;
     }
 
@@ -1578,23 +1696,23 @@ fn enforce_zero_overlap_postpass(
     let overlaps_any = |cand: &CompactZoneLayout, list: &[BentoPlacedItem]| -> bool {
         list.iter().any(|other| compact_layouts_overlap(cand, &other.layout))
     };
-
-    let is_manual_locked = |it: &BentoPlacedItem| -> bool {
-        match it.source {
-            BentoCardSource::SingleTile(_) => true,
-            BentoCardSource::Zone(zidx) => zones.get(zidx).is_some_and(|z| {
-                (z.free_x.is_some() && z.free_y.is_some())
-                    || (z.custom_position && z.bento_cols > 0)
-            }),
-        }
+    let overlaps_ext_strict = |cand: &CompactZoneLayout| -> bool {
+        rect_collides_external_obstacles(layout_to_rect(cand), external_obstacles, dpi, true)
     };
+
     // Accept manually positioned cards FIRST so post-pass overlap guard locks user-placed cards
     // in place and gently nudges only colliding auto/secondary cards.
     let mut ordered = core::mem::take(placed);
     ordered.sort_by_key(|it| if is_manual_locked(it) { 0u8 } else { 1u8 });
 
     for mut item in ordered {
-        if !overlaps_any(&item.layout, &accepted) {
+        let hits_ext = rect_collides_external_obstacles(
+            layout_to_rect(&item.layout),
+            external_obstacles,
+            dpi,
+            !is_manual_locked(&item),
+        );
+        if !overlaps_any(&item.layout, &accepted) && !hits_ext {
             accepted.push(item);
             continue;
         }
@@ -1673,7 +1791,7 @@ fn enforce_zero_overlap_postpass(
                             view_mode: item.spec.view_mode,
                         };
                         let cand_layout = build_compact_layout_from_spec(cand_spec, card_kind, grid);
-                        if !overlaps_any(&cand_layout, &accepted) {
+                        if !overlaps_any(&cand_layout, &accepted) && !overlaps_ext_strict(&cand_layout) {
                             occ.occupy(gc, gr, try_c, try_r);
                             relocated = Some((cand_spec, cand_layout));
                             break 'grid_search;
@@ -1684,7 +1802,7 @@ fn enforce_zero_overlap_postpass(
         }
 
         // Stage 2: Pixel-space repulsion sweep fallback inside usable work area, sorted by
-        // nearest outer edge (Left/Right wing) first instead of naive left-to-right scanning.
+        // nearest outer edge (Left/Right wing) first while strictly avoiding external obstacles.
         if relocated.is_none() {
             let step_x = (grid.cell_w + grid.gap_x).max(16);
             let step_y = (grid.cell_h + grid.gap_y).max(16);
@@ -1692,9 +1810,12 @@ fn enforce_zero_overlap_postpass(
             let x_max = (grid.work_left + grid.work_w - grid.outer_margin_x).max(x_min + grid.cell_w);
             let y_min = grid.usable_top;
             let y_max = grid.usable_bottom.max(y_min + grid.cell_h);
+            let two_row_h = (grid.cell_h * 2 + grid.gap_y).min((y_max - y_min).max(grid.cell_h));
 
             let sizes = [
                 (item.layout.logical_w, item.layout.logical_h),
+                (item.layout.logical_w, two_row_h),
+                (grid.cell_w * 2 + grid.gap_x, two_row_h),
                 (item.layout.logical_w, grid.cell_h),
                 (grid.cell_w * 2 + grid.gap_x, grid.cell_h),
                 (grid.cell_w, grid.cell_h),
@@ -1731,7 +1852,7 @@ fn enforce_zero_overlap_postpass(
                         cand_layout.logical_y = y;
                         cand_layout.logical_w = w;
                         cand_layout.logical_h = h;
-                        if !overlaps_any(&cand_layout, &accepted) {
+                        if !overlaps_any(&cand_layout, &accepted) && !overlaps_ext_strict(&cand_layout) {
                             relocated = Some((item.spec, cand_layout));
                             break 'px_search;
                         }
@@ -1781,14 +1902,14 @@ fn place_zone_rect(
     let right_start = (tc - BENTO_WING_COLS).max(BENTO_WING_COLS);
 
     // Free wing (full desktop): honor exact (cols, rows) at requested (global_col, row)
-    // or nearest free slot across the full desktop first; ONLY shrink as absolute last resort.
+    // or nearest free slot across the full desktop first; keep >= 2 rows before ever collapsing to 1.
     if pref_wing == ZoneWing::Free {
         let (pc, pr) = pref_pos.unwrap_or(((tc - *cols).max(0) / 2, 0));
         if let Some((gc, r)) = occ.find_nearest_free(pc, pr, *cols, *rows) {
             occ.occupy(gc, r, *cols, *rows);
             return Some((ZoneWing::Free, gc, r));
         }
-        for shrink_r in (1..*rows).rev() {
+        for shrink_r in (2..*rows).rev() {
             if let Some((gc, r)) = occ.find_nearest_free(pc, pr, *cols, shrink_r) {
                 occ.occupy(gc, r, *cols, shrink_r);
                 *rows = shrink_r;
@@ -1796,13 +1917,29 @@ fn place_zone_rect(
             }
         }
         if *cols > 2 {
-            for shrink_r in (1..=*rows).rev() {
+            for shrink_r in (2..=*rows).rev() {
                 if let Some((gc, r)) = occ.find_nearest_free(pc, pr, 2, shrink_r) {
                     occ.occupy(gc, r, 2, shrink_r);
                     *cols = 2;
                     *rows = shrink_r;
                     return Some((ZoneWing::Free, gc, r));
                 }
+            }
+        }
+        // Absolute last resort: 1-row slot only when no >= 2-row slot exists anywhere.
+        if *rows > 1 {
+            if let Some((gc, r)) = occ.find_nearest_free(pc, pr, *cols, 1) {
+                occ.occupy(gc, r, *cols, 1);
+                *rows = 1;
+                return Some((ZoneWing::Free, gc, r));
+            }
+        }
+        if *cols > 2 {
+            if let Some((gc, r)) = occ.find_nearest_free(pc, pr, 2, 1) {
+                occ.occupy(gc, r, 2, 1);
+                *cols = 2;
+                *rows = 1;
+                return Some((ZoneWing::Free, gc, r));
             }
         }
         return None;
@@ -1950,8 +2087,9 @@ fn place_zone_rect(
         return Some((w, lc, gr));
     }
 
-    // 4. Absolute last resort: shrink rows (keeping full width) across outer -> inward -> full grid.
-    for shrink_r in (1..*rows).rev() {
+    // 4a. Shrink rows down to 2 (keeping full width) across outer -> inward -> full grid,
+    // avoiding 1-row squashing that truncates card headers/labels.
+    for shrink_r in (2..*rows).rev() {
         for &(band_wing, c0, c1, use_pref) in &outer_bands {
             if let Some((gc, gr)) = try_band(occ, *cols, shrink_r, c0, c1, use_pref) {
                 *rows = shrink_r;
@@ -1979,9 +2117,9 @@ fn place_zone_rect(
         }
     }
 
-    // 5. Absolute last resort: narrow width (4 -> 2 cols) across outer -> inward -> full grid.
+    // 4b. Narrow width (4 -> 2 cols) while preserving >= 2 rows BEFORE ever collapsing to 1 row.
     if *cols > 2 {
-        for shrink_r in (1..=*rows).rev() {
+        for shrink_r in (2..=*rows).rev() {
             for &(band_wing, c0, c1, use_pref) in &outer_bands {
                 if let Some((gc, gr)) = try_band(occ, 2, shrink_r, c0, c1, use_pref) {
                     *cols = 2;
@@ -2011,6 +2149,40 @@ fn place_zone_rect(
                 let (w, lc) = global_col_to_preferred_wing_col(gc, tc, 2, true);
                 return Some((w, lc, gr));
             }
+        }
+    }
+
+    // 5. Absolute last resort (e.g. ultra-short 1-row screen): allow 1-row placement.
+    for try_c in [*cols, 2] {
+        if try_c > *cols {
+            continue;
+        }
+        for &(band_wing, c0, c1, use_pref) in &outer_bands {
+            if let Some((gc, gr)) = try_band(occ, try_c, 1, c0, c1, use_pref) {
+                *cols = try_c;
+                *rows = 1;
+                let out_col = if band_wing == ZoneWing::Right {
+                    gc - right_start
+                } else {
+                    gc
+                };
+                return Some((band_wing, out_col, gr));
+            }
+        }
+        for avoid_center in [true, false] {
+            for &(c0, c1) in &inward_bands {
+                if let Some((gc, gr)) = try_inward_band(occ, try_c, 1, c0, c1, avoid_center) {
+                    *cols = try_c;
+                    *rows = 1;
+                    return Some((ZoneWing::Free, gc, gr));
+                }
+            }
+        }
+        if let Some((gc, gr)) = try_band(occ, try_c, 1, 0, tc, false) {
+            *cols = try_c;
+            *rows = 1;
+            let (w, lc) = global_col_to_preferred_wing_col(gc, tc, try_c, true);
+            return Some((w, lc, gr));
         }
     }
 

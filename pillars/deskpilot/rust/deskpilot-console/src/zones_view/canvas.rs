@@ -13,14 +13,15 @@ use crate::layout::Rect;
 use crate::renderer::{FontWeight, FramePainter, TextAlign, TextStyle};
 use crate::theme::{Color, ThemePalette};
 use crate::widgets::{
-    ButtonState, ButtonVariant, CardLevel, DropdownEvent, LumeButton, LumeCard,
+    ButtonState, ButtonVariant, CardLevel, DropdownEvent, LumeButton, LumeCard, ToastKind,
 };
 
 use super::{
     ActiveDrag, BORDER_STYLES, BUILTIN_WIDGETS, COLLISION_GAP_DIP, ContextBtn, DragKind,
     FloatingBarTarget, QuickBarBtn, ResizeEdge, SNAP_TOLERANCE_DIP, SnapGuide, ToolbarBtn,
     ZoneRectDip, ZonesAction, ZonesCursor, ZonesView, apply_resize_edge, compute_zone_rect_dip,
-    infer_theme_mode, resolve_drag_overlap, round_tenths, snap_rect_to_targets,
+    find_snapshot_builtin_widget_rect, find_snapshot_system_rect, infer_theme_mode,
+    resolve_drag_overlap, round_tenths, snap_rect_to_targets, snapshot_custom_widget_rects,
 };
 
 const TOOLBAR_H: f32 = 34.0;
@@ -112,8 +113,15 @@ impl ZonesView {
                 if !store.get_bool(("DynamicIsland", "Enabled"), false) {
                     return None;
                 }
-                if let Some(it) = self.snapshot_item("dynamic_island") {
-                    return Some(it);
+                if let Some(snap) = self.snapshot.as_ref() {
+                    if let Some(it) = find_snapshot_system_rect(
+                        snap,
+                        &["system:dynamic_island", "dynamic_island", "island"],
+                        self.work_w,
+                        self.work_h,
+                    ) {
+                        return Some(it);
+                    }
                 }
                 let w = 236.0;
                 let h = 38.0;
@@ -128,8 +136,15 @@ impl ZonesView {
                 if !store.get_bool(("TopSystemBar", "Enabled"), true) {
                     return None;
                 }
-                if let Some(it) = self.snapshot_item("top_system_bar") {
-                    return Some(it);
+                if let Some(snap) = self.snapshot.as_ref() {
+                    if let Some(it) = find_snapshot_system_rect(
+                        snap,
+                        &["system:top_capsule", "top_system_bar", "topbar"],
+                        self.work_w,
+                        self.work_h,
+                    ) {
+                        return Some(it);
+                    }
                 }
                 let vertical = store
                     .get_str(("TopSystemBar", "Orientation"), "horizontal")
@@ -153,8 +168,15 @@ impl ZonesView {
                 if !store.get_bool(("Dock", "Enabled"), false) {
                     return None;
                 }
-                if let Some(it) = self.snapshot_item("dock") {
-                    return Some(it);
+                if let Some(snap) = self.snapshot.as_ref() {
+                    if let Some(it) = find_snapshot_system_rect(
+                        snap,
+                        &["system:floating_dock", "dock"],
+                        self.work_w,
+                        self.work_h,
+                    ) {
+                        return Some(it);
+                    }
                 }
                 let vertical = store
                     .get_str(("Dock", "Orientation"), "horizontal")
@@ -180,8 +202,12 @@ impl ZonesView {
                 if !store.get_bool(("Widgets", en_key.as_str()), false) {
                     return None;
                 }
-                if let Some(it) = self.snapshot_item(meta.id) {
-                    return Some(it);
+                if let Some(snap) = self.snapshot.as_ref() {
+                    if let Some(it) =
+                        find_snapshot_builtin_widget_rect(snap, meta.id, self.work_w, self.work_h)
+                    {
+                        return Some(it);
+                    }
                 }
                 let x_key = format!("{}X", meta.key_prefix);
                 let y_key = format!("{}Y", meta.key_prefix);
@@ -193,14 +219,6 @@ impl ZonesView {
             }
             _ => None,
         }
-    }
-
-    fn snapshot_item(&self, id: &str) -> Option<ZoneRectDip> {
-        let snap = self.snapshot.as_ref()?;
-        snap.items
-            .iter()
-            .find(|it| it.id.eq_ignore_ascii_case(id) && it.w > 8.0 && it.h > 8.0)
-            .map(|it| ZoneRectDip::new(it.x, it.y, it.w, it.h).clamp_in_work(self.work_w, self.work_h))
     }
 
     fn peer_obstacles(&self, exclude_zone_id: &str) -> Vec<ZoneRectDip> {
@@ -433,6 +451,20 @@ impl ZonesView {
                     .with_weight(FontWeight::Medium)
                     .with_align(TextAlign::Center);
                 painter.draw_text(meta.label, r.inset(3.0, 2.0), st, Color::from_rgb(0xE4, 0xE7, 0xEC));
+            }
+        }
+
+        // Custom QuickJS widgets reported by host snapshot (preserved read-only mirror)
+        if let Some(snap) = self.snapshot.as_ref() {
+            for (label, dip) in snapshot_custom_widget_rects(snap, self.work_w, self.work_h) {
+                let r = self.dip_to_stage(dip);
+                painter.fill_rounded_rect(r, 8.0, Color::from_rgba(28, 32, 42, 165));
+                painter.stroke_rounded_rect(r, 8.0, palette.accent.with_alpha(0.32), 1.0);
+                let st = TextStyle::new(9.0)
+                    .with_weight(FontWeight::Medium)
+                    .with_align(TextAlign::Center)
+                    .with_ellipsis(true);
+                painter.draw_text(&label, r.inset(3.0, 2.0), st, Color::from_rgb(0xDC, 0xE4, 0xF2));
             }
         }
 
@@ -1410,26 +1442,39 @@ impl ZonesView {
     // Action Execution: Toolbar, Context Bar & Floating Quick Bar
     // -----------------------------------------------------------------------
 
-    fn exec_toolbar_btn(&mut self, btn: ToolbarBtn, store: &mut ConfigStore) -> ZonesAction {
+    pub(crate) fn exec_toolbar_btn(&mut self, btn: ToolbarBtn, store: &mut ConfigStore) -> ZonesAction {
         match btn {
             ToolbarBtn::WingAuto => {
                 store.reset_zones_to_wing_auto();
                 let _ = store.save_atomic();
                 self.zones = store.zones();
                 self.sync_inspector_widgets(store);
-                ZonesAction::ConfigSavedSyncZones
+                ZonesAction::ConfigSavedSyncZonesWithToast(
+                    "已执行双翼一键整理，正在同步桌面布局".to_string(),
+                    ToastKind::Success,
+                )
             }
             ToolbarBtn::FramesToggle => {
                 let next = !store.get_bool("ShowDesktopZoneFrames", true);
                 store.set_bool("ShowDesktopZoneFrames", next);
                 let _ = store.save_atomic();
-                ZonesAction::ConfigSavedSyncZones
+                let msg = if next {
+                    "已开启桌面分区玻璃边框"
+                } else {
+                    "已隐藏桌面分区玻璃边框"
+                };
+                ZonesAction::ConfigSavedSyncZonesWithToast(msg.to_string(), ToastKind::Info)
             }
             ToolbarBtn::AutoAdapt => {
                 let next = !store.get_bool("AutoAdaptLayout", true);
                 store.set_bool("AutoAdaptLayout", next);
                 let _ = store.save_atomic();
-                ZonesAction::ConfigSavedSyncZones
+                let msg = if next {
+                    "已开启自适应分区布局，正在同步桌面"
+                } else {
+                    "已关闭自适应分区布局，正在同步桌面"
+                };
+                ZonesAction::ConfigSavedSyncZonesWithToast(msg.to_string(), ToastKind::Info)
             }
             ToolbarBtn::AddZone => self.create_new_zone(store),
             ToolbarBtn::ReloadWallpaper => ZonesAction::RequestReloadWallpaper,
@@ -1437,7 +1482,10 @@ impl ZonesView {
                 store.reset_zones_to_default();
                 let _ = store.save_atomic();
                 self.sync_from_store(store, None, &[]);
-                ZonesAction::ConfigSavedSyncZones
+                ZonesAction::ConfigSavedSyncZonesWithToast(
+                    "已重置为默认 6 分区布局，正在同步桌面".to_string(),
+                    ToastKind::Success,
+                )
             }
         }
     }

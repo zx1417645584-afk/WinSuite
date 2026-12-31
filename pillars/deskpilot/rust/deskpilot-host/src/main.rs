@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app_linker;
+mod bookmarks;
 mod clipboard;
 mod config;
 mod control_center;
@@ -68,8 +69,8 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    GetAsyncKeyState, GetDoubleClickTime, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
@@ -110,6 +111,13 @@ const WM_LIVE_SPATIAL: u32 = WM_APP + 0x215;
 const WM_DESKTOP_UI_REFRESH: u32 = WM_APP + 0x216;
 const WM_EXIT_BENTO_EDIT: u32 = WM_APP + 0x217;
 const WM_HOST_RESTORE_DESKTOP_ZORDER: u32 = WM_APP + 0x218;
+// Note: WM_APP + 0x219 is reserved by `spatial_zones::WM_HOST_PAGE_SWITCH`.
+const WM_ARRANGE_ONLY: u32 = WM_APP + 0x21A;
+const WM_RESTORE_ICON_LAYOUT: u32 = WM_APP + 0x21B;
+const WM_TOGGLE_SPATIAL_EDIT: u32 = WM_APP + 0x21C;
+const WM_REFRESH_TRAY: u32 = WM_APP + 0x21D;
+
+const SYNC_OVERLAYS_NOTIFY_CONSOLE: WPARAM = 1;
 
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const SPI_SETDESKWALLPAPER: usize = 0x0014;
@@ -160,6 +168,7 @@ static WIN_D_HOST_HWND: AtomicUsize = AtomicUsize::new(0);
 
 fn restore_all_desktop_overlays_zorder() {
     spatial_zones::SpatialZoneManager::ensure_all_above_desktop();
+    spatial_zones::DesktopPagerManager::ensure_above_desktop();
     widgets::WidgetsManager::ensure_all_above_desktop();
     custom_widget::CustomWidgetManager::ensure_all_above_desktop();
     organizer::OrganizerManager::ensure_all_above_desktop();
@@ -213,6 +222,278 @@ static LIVE_DOCK_TILT_BITS: AtomicU64 = AtomicU64::new(0);
 static LIVE_TOPBAR_TILT_BITS: AtomicU64 = AtomicU64::new(0);
 static LIVE_SPATIAL_IPC_QUEUE: std::sync::Mutex<Vec<ipc::LiveSpatialUpdate>> =
     std::sync::Mutex::new(Vec::new());
+static ICON_LAYOUT_BACKUP: std::sync::Mutex<Option<Vec<(String, i32, i32)>>> =
+    std::sync::Mutex::new(None);
+
+struct RestoreIconResult {
+    matched_count: usize,
+    moved_count: usize,
+}
+
+fn icon_backup_file_path() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let trimmed = appdata.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(trimmed)
+            .join("DeskPilot")
+            .join("icon_backup.json"),
+    )
+}
+
+fn escape_icon_backup_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn serialize_icon_backup_json(entries: &[(String, i32, i32)]) -> String {
+    let mut out = String::from("[");
+    for (idx, (label, x, y)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"Label\":\"");
+        out.push_str(&escape_icon_backup_json(label));
+        out.push_str("\",\"X\":");
+        out.push_str(&x.to_string());
+        out.push_str(",\"Y\":");
+        out.push_str(&y.to_string());
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_backup_json_string_at(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, esc)) = chars.next() {
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                return None;
+            }
+        } else if ch == '"' {
+            return Some((out, &rest[idx + 1..]));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_backup_json_i32_after(obj: &str, key: &str) -> Option<i32> {
+    let pat = format!("\"{}\"", key);
+    let pos = obj.find(&pat)?;
+    let after_key = &obj[pos + pat.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let mut end = 0usize;
+    for (idx, ch) in after_colon.char_indices() {
+        if ch.is_ascii_digit() || (idx == 0 && ch == '-') {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    after_colon[..end].parse::<i32>().ok()
+}
+
+fn parse_backup_json_label(obj: &str) -> Option<(String, &str)> {
+    let pos = obj.find("\"Label\"")?;
+    let after_key = &obj[pos + "\"Label\"".len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    parse_backup_json_string_at(after_colon)
+}
+
+fn parse_icon_backup_json(raw: &str) -> Vec<(String, i32, i32)> {
+    let mut out = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in raw.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        let slice = &raw[st..=idx];
+                        if let Some((label, after_label)) = parse_backup_json_label(slice) {
+                            if let (Some(x), Some(y)) = (
+                                parse_backup_json_i32_after(after_label, "X"),
+                                parse_backup_json_i32_after(after_label, "Y"),
+                            ) {
+                                if !label.trim().is_empty() {
+                                    out.push((label, x, y));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_desktop_icon_snapshot() -> bool {
+    if ICON_LAYOUT_BACKUP
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_ref().is_some_and(|v| !v.is_empty()))
+    {
+        return true;
+    }
+    icon_backup_file_path().is_some_and(|p| p.is_file())
+}
+
+fn save_desktop_icon_snapshot_from_live(live: &[smtc::DesktopIconPos]) {
+    if live.is_empty() {
+        return;
+    }
+    let entries: Vec<(String, i32, i32)> = live
+        .iter()
+        .filter(|ic| !ic.label.trim().is_empty())
+        .map(|ic| (ic.label.clone(), ic.x, ic.y))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let json = serialize_icon_backup_json(&entries);
+    if let Ok(mut g) = ICON_LAYOUT_BACKUP.lock() {
+        *g = Some(entries);
+    }
+    if let Some(path) = icon_backup_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, json.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn load_desktop_icon_snapshot() -> Option<Vec<(String, i32, i32)>> {
+    if let Ok(g) = ICON_LAYOUT_BACKUP.lock() {
+        if let Some(entries) = g.as_ref().filter(|v| !v.is_empty()) {
+            return Some(entries.clone());
+        }
+    }
+    let path = icon_backup_file_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed = parse_icon_backup_json(&raw);
+    if parsed.is_empty() {
+        return None;
+    }
+    if let Ok(mut g) = ICON_LAYOUT_BACKUP.lock() {
+        *g = Some(parsed.clone());
+    }
+    Some(parsed)
+}
+
+fn plan_restore_icon_moves(
+    live: &[smtc::DesktopIconPos],
+    snap: &[(String, i32, i32)],
+) -> (Vec<(i32, i32, i32)>, usize) {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut by_label: HashMap<String, VecDeque<(i32, i32)>> = HashMap::new();
+    for (label, x, y) in snap {
+        let key = label.trim().to_lowercase();
+        if !key.is_empty() {
+            by_label.entry(key).or_default().push_back((*x, *y));
+        }
+    }
+    let mut moves = Vec::new();
+    let mut matched = 0usize;
+    for ic in live {
+        let key = ic.label.trim().to_lowercase();
+        if let Some(queue) = by_label.get_mut(&key) {
+            if let Some((tx, ty)) = queue.pop_front() {
+                matched += 1;
+                if (ic.x - tx).abs() > 1 || (ic.y - ty).abs() > 1 {
+                    moves.push((ic.index, tx, ty));
+                }
+            }
+        }
+    }
+    (moves, matched)
+}
+
+fn restore_desktop_icon_snapshot(smtc: &smtc::NativeCoreSmtc) -> Option<RestoreIconResult> {
+    let snap = load_desktop_icon_snapshot()?;
+    let lv = config::find_desktop_listview();
+    if lv.is_null() {
+        return Some(RestoreIconResult {
+            matched_count: 0,
+            moved_count: 0,
+        });
+    }
+    let live = smtc.read_desktop_icons(lv);
+    let (moves, matched_count) = plan_restore_icon_moves(&live, &snap);
+    let moved_count = if moves.is_empty() {
+        0
+    } else {
+        smtc.move_desktop_icons(lv, &moves)
+    };
+    if moved_count > 0 {
+        spatial_zones::SpatialZoneManager::invalidate_scan();
+        organizer::OrganizerManager::invalidate_scan();
+    }
+    Some(RestoreIconResult {
+        matched_count,
+        moved_count,
+    })
+}
 
 fn enqueue_live_spatial_ipc_update(update: ipc::LiveSpatialUpdate) {
     if let Ok(mut q) = LIVE_SPATIAL_IPC_QUEUE.lock() {
@@ -236,6 +517,9 @@ const HOTKEY_RADIAL_MENU: i32 = 104;
 const HOTKEY_DOCK_SUMMON: i32 = 105;
 pub(crate) const HOTKEY_BENTO_EDIT: i32 = 106;
 pub(crate) const HOTKEY_BENTO_EDIT_ESC: i32 = 107;
+pub(crate) const HOTKEY_PAGE_PREV: i32 = 108;
+pub(crate) const HOTKEY_PAGE_NEXT: i32 = 109;
+pub(crate) const HOTKEY_BOOKMARK_DRAWER: i32 = 110;
 
 const CMD_OPEN_CONSOLE: usize = 1001;
 const CMD_OPEN_ZONES: usize = 1002;
@@ -245,11 +529,13 @@ const CMD_OPEN_CLEANUP: usize = 1005;
 const CMD_TOGGLE_ICONS: usize = 1006;
 const CMD_OPEN_SEARCH: usize = 1007;
 const CMD_OPEN_CLIPBOARD: usize = 1008;
+const CMD_OPEN_BOOKMARKS: usize = 1009;
 const CMD_EXIT: usize = 1099;
 
 const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
 const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
 const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+const RI_MOUSE_WHEEL: u16 = 0x0400;
 
 struct HostUiState {
     glass: Option<Arc<glass::NativeGlassLib>>,
@@ -389,6 +675,8 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
             "SPACE" => vk = Some(0x20),
             "TAB" => vk = Some(0x09),
             "ENTER" | "RETURN" => vk = Some(0x0D),
+            "LEFT" => vk = Some(0x25),
+            "RIGHT" => vk = Some(0x27),
             s if s.starts_with('F') && s.len() >= 2 => {
                 if let Ok(n) = s[1..].parse::<u32>() {
                     if (1..=12).contains(&n) {
@@ -727,6 +1015,7 @@ fn repaint_overlays_glass_staged(host_hwnd: HWND, stage: usize) {
         1 => {
             island::DynamicIslandManager::repaint_glass_only();
             organizer::OrganizerManager::repaint_glass_only();
+            spatial_zones::DesktopPagerManager::repaint_glass_only();
             Some(2)
         }
         2 => {
@@ -775,6 +1064,7 @@ fn sync_native_overlays() {
         }
     };
     desktop_layout::set_surface_icon_size_px(cfg.bento_icon_size);
+    desktop_layout::set_active_obstacle_page(cfg.desktop_pages.clamped_active_page());
     let card_opacity_changed = widgets::base::set_global_card_opacity(cfg.bento_card_opacity);
     let Some((glass_opt, smtc_opt, host_hwnd, overlays_visible)) = HOST_UI.with(|cell| {
         cell.try_borrow_mut().ok().map(|mut st| {
@@ -909,6 +1199,25 @@ fn sync_native_overlays() {
     desktop_layout::replace_kind_obstacles(
         desktop_layout::SurfaceKind::SystemReserved,
         reserved_obstacles,
+    );
+
+    // Tier-3 (Stage 1.5): Sync built-in & custom desktop widgets BEFORE SpatialZoneManager so
+    // `OBSTACLES` already contains `widget:calendar` and every active widget on the very first frame,
+    // preventing Bento cards from overlapping newly enabled widgets.
+    widgets::WidgetsManager::set_host_hwnd(host_hwnd);
+    widgets::WidgetsManager::sync(
+        &cfg,
+        &metrics,
+        glass_opt.as_ref(),
+        smtc_opt.as_ref(),
+        true,
+    );
+    custom_widget::CustomWidgetManager::sync(
+        &cfg,
+        &metrics,
+        glass_opt.as_ref(),
+        host_hwnd,
+        true,
     );
 
     // Stage 2: Route between Compact 3D-Tilted Interactive Icon Zones (`SpatialZoneManager`) and
@@ -1063,25 +1372,6 @@ fn sync_native_overlays() {
         true,
     );
 
-    // Tier-3: 12 Built-In Optical Liquid Glass Desktop Widgets (never hidden by desktop QuickHide)
-    widgets::WidgetsManager::set_host_hwnd(host_hwnd);
-    widgets::WidgetsManager::sync(
-        &cfg,
-        &metrics,
-        glass_opt.as_ref(),
-        smtc_opt.as_ref(),
-        true,
-    );
-
-    // Tier-3: Custom QuickJS Declarative Desktop Widgets (never hidden by desktop QuickHide)
-    custom_widget::CustomWidgetManager::sync(
-        &cfg,
-        &metrics,
-        glass_opt.as_ref(),
-        host_hwnd,
-        true,
-    );
-
     // Bidirectional corridor calibration: once SpatialZoneManager, WidgetsManager, and
     // CustomWidgetManager have published their latest obstacles, re-sync the Floating Dock
     // (instant no-op via sync_sig if corridor width is unchanged) and refresh its exact
@@ -1112,6 +1402,15 @@ fn sync_native_overlays() {
         }
     }
 
+    // Module 2: Sync Desktop Multi-Page Canvas state & Liquid-Glass Page Indicator Pill
+    spatial_zones::DesktopPagerManager::sync(
+        &cfg,
+        &metrics,
+        glass_opt.as_ref(),
+        host_hwnd,
+        overlays_visible,
+    );
+
     HOST_UI.with(|cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
             st.tuner.sync_from_config(&cfg);
@@ -1122,6 +1421,8 @@ fn sync_native_overlays() {
     let host_hwnd_ptr = host_hwnd as HWND;
     clipboard::ClipboardManager::sync(host_hwnd_ptr, &cfg.clipboard_history, glass_opt.as_ref());
     quick_search::QuickSearchManager::sync(&cfg.quick_search, glass_opt.as_ref());
+    // Module 3: Right-Edge Global Bookmark Drawer (Alt+B + smart right-edge dwell)
+    bookmarks::BookmarkDrawerManager::sync(&cfg, glass_opt.as_ref());
 
     // Pure-Rust instant overlays: Radial Menu (Alt+W), Screenshot OCR+Translate (Alt+Q), Taskbar Beautifier
     fn trigger_translate_now() {
@@ -1176,6 +1477,9 @@ fn sync_native_overlays() {
             UnregisterHotKey(host_hwnd_ptr, HOTKEY_RADIAL_MENU);
             UnregisterHotKey(host_hwnd_ptr, HOTKEY_DOCK_SUMMON);
             UnregisterHotKey(host_hwnd_ptr, HOTKEY_BENTO_EDIT);
+            UnregisterHotKey(host_hwnd_ptr, HOTKEY_PAGE_PREV);
+            UnregisterHotKey(host_hwnd_ptr, HOTKEY_PAGE_NEXT);
+            UnregisterHotKey(host_hwnd_ptr, HOTKEY_BOOKMARK_DRAWER);
         }
         let mut hk_status = ipc::HotkeyStatusReport {
             translate_hotkey: cfg.translate.screenshot_hotkey.clone(),
@@ -1222,6 +1526,35 @@ fn sync_native_overlays() {
                 "HOTKEY_BENTO_EDIT (Alt+E) registration failed (code={err}): {}",
                 format_hotkey_error("Alt+E", err)
             ));
+        }
+        // Zero-conflict Desktop Multi-Page Canvas hotkeys (Win+Alt+Left / Win+Alt+Right)
+        if cfg.desktop_pages.enabled && cfg.desktop_pages.clamped_page_count() > 1 {
+            if let Err(err) =
+                register_hotkey_safe(host_hwnd_ptr, HOTKEY_PAGE_PREV, "Win+Alt+Left")
+            {
+                log_hotkey_diagnostic(&format!(
+                    "HOTKEY_PAGE_PREV (Win+Alt+Left) registration failed (code={err}): {}",
+                    format_hotkey_error("Win+Alt+Left", err)
+                ));
+            }
+            if let Err(err) =
+                register_hotkey_safe(host_hwnd_ptr, HOTKEY_PAGE_NEXT, "Win+Alt+Right")
+            {
+                log_hotkey_diagnostic(&format!(
+                    "HOTKEY_PAGE_NEXT (Win+Alt+Right) registration failed (code={err}): {}",
+                    format_hotkey_error("Win+Alt+Right", err)
+                ));
+            }
+        }
+        // Module 3: Global Right-Edge Bookmark Drawer hotkey (default Alt+B)
+        if cfg.bookmark_drawer.enabled {
+            let spec = cfg.bookmark_drawer.hotkey.as_str();
+            if let Err(err) = register_hotkey_safe(host_hwnd_ptr, HOTKEY_BOOKMARK_DRAWER, spec) {
+                log_hotkey_diagnostic(&format!(
+                    "HOTKEY_BOOKMARK_DRAWER ({spec}) registration failed (code={err}): {}",
+                    format_hotkey_error(spec, err)
+                ));
+            }
         }
         if let Ok(mut guard) = HOTKEY_STATUS.lock() {
             *guard = Some(hk_status);
@@ -1994,7 +2327,12 @@ fn main() {
                 if msg.action.eq_ignore_ascii_case("restore") {
                     PostMessageW(hwnd_raw as HWND, WM_RESTORE_TASKBAR, 0, 0);
                 } else {
-                    PostMessageW(hwnd_raw as HWND, WM_SYNC_OVERLAYS, 0, 0);
+                    PostMessageW(
+                        hwnd_raw as HWND,
+                        WM_SYNC_OVERLAYS,
+                        SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                        0,
+                    );
                 }
                 return ipc::IpcResponse::ok("taskbar");
             }
@@ -2014,7 +2352,12 @@ fn main() {
                         return ipc::IpcResponse::ok("triggered");
                     }
                     "cooldown" | "restart" => {
-                        PostMessageW(hwnd_raw as HWND, WM_SYNC_OVERLAYS, 0, 0);
+                        PostMessageW(
+                            hwnd_raw as HWND,
+                            WM_SYNC_OVERLAYS,
+                            SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                            0,
+                        );
                         return ipc::IpcResponse::ok("restarted");
                     }
                     _ => return ipc::IpcResponse::ok("ack"),
@@ -2084,7 +2427,12 @@ fn main() {
                         payload_json: format!("{{\"TiltAngleDeg\":{:.1}}}", deg),
                     };
                 }
-                PostMessageW(hwnd_raw as HWND, WM_SYNC_OVERLAYS, 0, 0);
+                PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_SYNC_OVERLAYS,
+                    SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                    0,
+                );
                 return ipc::IpcResponse::ok("synced");
             }
             if cmd.eq_ignore_ascii_case("LiveTopBar") {
@@ -2097,7 +2445,12 @@ fn main() {
                         payload_json: format!("{{\"TiltAngleDeg\":{:.1}}}", deg),
                     };
                 }
-                PostMessageW(hwnd_raw as HWND, WM_SYNC_OVERLAYS, 0, 0);
+                PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_SYNC_OVERLAYS,
+                    SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                    0,
+                );
                 return ipc::IpcResponse::ok("synced");
             }
             if cmd.eq_ignore_ascii_case("LiveSpatial") {
@@ -2115,11 +2468,34 @@ fn main() {
                 return ipc::IpcResponse::ok("glass_refreshed");
             }
             if cmd.eq_ignore_ascii_case("SyncZones")
+                && msg.action.eq_ignore_ascii_case("arrange_only")
+            {
+                PostMessageW(hwnd_raw as HWND, WM_ARRANGE_ONLY, 0, 0);
+                return ipc::IpcResponse::ok("arranged");
+            }
+            if cmd.eq_ignore_ascii_case("RestoreIconLayout") {
+                PostMessageW(hwnd_raw as HWND, WM_RESTORE_ICON_LAYOUT, 0, 0);
+                return ipc::IpcResponse::ok("restoring");
+            }
+            if cmd.eq_ignore_ascii_case("ToggleSpatialEdit") {
+                PostMessageW(hwnd_raw as HWND, WM_TOGGLE_SPATIAL_EDIT, 0, 0);
+                return ipc::IpcResponse::ok("toggled_spatial_edit");
+            }
+            if cmd.eq_ignore_ascii_case("RefreshTray") {
+                PostMessageW(hwnd_raw as HWND, WM_REFRESH_TRAY, 0, 0);
+                return ipc::IpcResponse::ok("tray_refreshed");
+            }
+            if cmd.eq_ignore_ascii_case("SyncZones")
                 || cmd.eq_ignore_ascii_case("SyncBeauty")
                 || cmd.eq_ignore_ascii_case("ConfigChanged")
                 || cmd.eq_ignore_ascii_case("SyncTranslateHotkey")
             {
-                PostMessageW(hwnd_raw as HWND, WM_SYNC_OVERLAYS, 0, 0);
+                PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_SYNC_OVERLAYS,
+                    SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                    0,
+                );
                 return ipc::IpcResponse::ok("synced");
             }
             if cmd.eq_ignore_ascii_case("OpenQuickSearch") {
@@ -2373,5 +2749,41 @@ mod launch_tab_tests {
             decide_wallpaper_capture_fallback(true, false, false, false),
             LiveCaptureFallbackAction::Noop
         );
+    }
+
+    #[test]
+    fn icon_backup_json_roundtrips_and_plans_restore_moves() {
+        let entries = vec![
+            ("此电脑".to_string(), 24, 32),
+            ("Notes \"A\"\\B".to_string(), 140, 220),
+            ("Report.pdf".to_string(), 260, 340),
+        ];
+        let json = serialize_icon_backup_json(&entries);
+        let parsed = parse_icon_backup_json(&json);
+        assert_eq!(parsed, entries);
+
+        let live = vec![
+            smtc::DesktopIconPos {
+                index: 0,
+                label: "此电脑".to_string(),
+                x: 24,
+                y: 32,
+            },
+            smtc::DesktopIconPos {
+                index: 1,
+                label: "report.pdf".to_string(),
+                x: 800,
+                y: 600,
+            },
+            smtc::DesktopIconPos {
+                index: 2,
+                label: "Unrelated.lnk".to_string(),
+                x: 500,
+                y: 500,
+            },
+        ];
+        let (moves, matched) = plan_restore_icon_moves(&live, &parsed);
+        assert_eq!(matched, 2);
+        assert_eq!(moves, vec![(1, 260, 340)]);
     }
 }

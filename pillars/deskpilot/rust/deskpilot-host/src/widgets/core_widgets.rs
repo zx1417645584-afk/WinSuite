@@ -701,12 +701,14 @@ fn render_clock<'a>(
                 OverlayTextAlign::Center,
             );
         } else {
-            let hero_sz = if expanded {
-                (lw * 0.14).clamp(38.0, 56.0) * dpi
-            } else {
-                34.0 * dpi
-            };
             let date_top = (h - 32.0 * dpi).max(h * 0.62);
+            let avail_h_logical = ((date_top - 18.0 * dpi) / safe_dpi).max(20.0);
+            let base_hero = if expanded {
+                (lw * 0.14).clamp(38.0, 56.0)
+            } else {
+                34.0
+            };
+            let hero_sz = base_hero.min(avail_h_logical * 0.78).max(20.0) * dpi;
             push_text(
                 out,
                 format!("{}{}", time_str, sec_str),
@@ -763,18 +765,21 @@ fn render_clock<'a>(
             );
         }
     } else {
-        let hero_sz = if expanded {
-            (lw * 0.165).clamp(44.0, 62.0) * dpi
-        } else {
-            40.0 * dpi
-        };
-        let sec_sz = if expanded {
-            (hero_sz * 0.44).clamp(20.0 * dpi, 28.0 * dpi)
-        } else {
-            18.0 * dpi
-        };
-        let sec_col_w = if expanded { 88.0 * dpi } else { 70.0 * dpi };
         let date_top = h - if expanded { 36.0 * dpi } else { 32.0 * dpi };
+        let time_top = 30.0 * dpi;
+        let time_bot = (date_top - 4.0 * dpi).max(time_top + 20.0 * dpi);
+        let avail_h_logical = ((time_bot - time_top) / safe_dpi).max(20.0);
+        let base_hero = if expanded {
+            (lw * 0.165).clamp(44.0, 62.0)
+        } else {
+            (lw * 0.165).clamp(24.0, 40.0)
+        };
+        let hero_sz = base_hero.min(avail_h_logical * 0.78).max(20.0) * dpi;
+        let sec_sz = (hero_sz * 0.45).clamp(
+            13.0 * dpi,
+            if expanded { 28.0 * dpi } else { 18.0 * dpi },
+        );
+        let sec_col_w = if expanded { 88.0 * dpi } else { 70.0 * dpi };
         push_text(
             out,
             "实时时钟",
@@ -791,19 +796,20 @@ fn render_clock<'a>(
             out,
             time_str,
             pad,
-            30.0 * dpi,
+            time_top,
             w - sec_col_w,
-            date_top - 4.0 * dpi,
+            time_bot,
             hero_sz,
             true,
             COL_TEXT_PRIMARY,
             OverlayTextAlign::Leading,
         );
+        let sec_top = (date_top - sec_sz * 1.45 - 6.0 * dpi).max(time_top);
         push_text(
             out,
             sec_str,
             w - sec_col_w - 4.0 * dpi,
-            (date_top - 40.0 * dpi).max(46.0 * dpi),
+            sec_top,
             w - pad,
             date_top - 6.0 * dpi,
             sec_sz,
@@ -911,6 +917,8 @@ fn render_pomodoro<'a>(
         let btn_h = 24.0 * dpi;
         let btn_y = h - pad - btn_h;
         let bar_y = btn_y - 10.0 * dpi;
+        let timer_avail_h = ((bar_y - 30.0 * dpi) / safe_dpi).max(18.0);
+        let timer_sz = (lh * 0.28).min(timer_avail_h * 0.78).clamp(16.0, 32.0) * dpi;
         push_text(
             out,
             format!("{:02}:{:02}", mins, secs),
@@ -918,7 +926,7 @@ fn render_pomodoro<'a>(
             26.0 * dpi,
             w - pad,
             bar_y - 4.0 * dpi,
-            (lh * 0.28).clamp(22.0, 32.0) * dpi,
+            timer_sz,
             true,
             COL_TEXT_PRIMARY,
             OverlayTextAlign::Center,
@@ -1235,18 +1243,26 @@ fn render_countdown<'a>(
 
     let bar_h = if expanded { 7.5 * dpi } else { 6.0 * dpi };
     let bar_y = h - if expanded { 40.0 * dpi } else { 34.0 * dpi };
-    let hero_sz = if expanded {
-        (lw * 0.14).clamp(42.0, 56.0) * dpi
+    let num_top = 32.0 * dpi;
+    let num_bot = (bar_y - 6.0 * dpi).max(num_top + 18.0 * dpi);
+    let avail_h_logical = ((num_bot - num_top) / safe_dpi).max(18.0);
+    let base_hero = if expanded {
+        (lw * 0.14).clamp(42.0, 56.0)
     } else {
-        38.0 * dpi
+        38.0
     };
+    let hero_sz = base_hero.min(avail_h_logical * 0.78).max(16.0) * dpi;
+    let suffix_sz = (if expanded { 14.0f32 } else { 12.5f32 })
+        .min(avail_h_logical * 0.56)
+        .max(10.0)
+        * dpi;
     push_text(
         out,
         big_num,
         pad,
-        34.0 * dpi,
+        num_top,
         w * 0.58,
-        bar_y - 8.0 * dpi,
+        num_bot,
         hero_sz,
         true,
         accent,
@@ -1256,10 +1272,10 @@ fn render_countdown<'a>(
         out,
         suffix,
         w * 0.56,
-        (bar_y - 36.0 * dpi).max(46.0 * dpi),
+        (num_bot - suffix_sz * 1.45).max(num_top),
         w - pad,
-        bar_y - 8.0 * dpi,
-        if expanded { 14.0 * dpi } else { 12.5 * dpi },
+        num_bot,
+        suffix_sz,
         true,
         COL_TEXT_SUB,
         OverlayTextAlign::Trailing,

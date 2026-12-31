@@ -7,6 +7,7 @@ pub enum IslandMode {
     Collapsed,
     Alert,
     Expanded,
+    Shelf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub fn compute_island_rect(
         IslandMode::Collapsed => (328.0f32, 38.0f32),
         IslandMode::Alert => (424.0f32, 54.0f32),
         IslandMode::Expanded => (1044.0f32.min((work_w_dip - 64.0).max(780.0)), 196.0f32),
+        IslandMode::Shelf => (600.0f32.min((work_w_dip - 80.0).max(440.0)), 164.0f32),
     };
     let w = (base_w * dpi_x).round() as i32;
     let h = (base_h * dpi_y).round() as i32;
@@ -103,6 +105,7 @@ pub enum ExpandedHitTarget {
     OpenConsole,
     OpenDownloads,
     OpenSettings,
+    OpenShelf,
     MediaPrev,
     MediaPlayPause,
     MediaNext,
@@ -139,13 +142,14 @@ pub fn hit_test_expanded_point(
             if px >= c0_r - btn_sz - 2.0 * dpi {
                 return ExpandedHitTarget::Collapse;
             }
-            for i in 0..3 {
+            for i in 0..4 {
                 let bx = c0_l + (i as f32) * (btn_sz + btn_gap);
                 if px >= bx && px <= bx + btn_sz {
                     return match i {
                         0 => ExpandedHitTarget::OpenConsole,
                         1 => ExpandedHitTarget::OpenDownloads,
-                        _ => ExpandedHitTarget::OpenSettings,
+                        2 => ExpandedHitTarget::OpenSettings,
+                        _ => ExpandedHitTarget::OpenShelf,
                     };
                 }
             }

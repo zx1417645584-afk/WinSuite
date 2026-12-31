@@ -100,6 +100,39 @@ pub enum BgReloadKind {
     DesktopOnly,
     WallpaperOnly,
     CustomWidgetsOnly,
+    DesktopAndCustomWidgets,
+}
+
+/// Typed host IPC operation queued by [`ConsoleShell`] for `main.rs` to execute off-thread
+/// and deliver the real [`ipc_client::IpcResponse`] back to the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostIpcOpKind {
+    DaemonTrigger,
+    SyncZones,
+    SyncZonesArrangeOnly,
+    RestoreIconLayout,
+    ToggleSpatialEdit,
+    SyncBeauty,
+    RefreshGlass,
+    RefreshTray,
+}
+
+/// Queued non-blocking host IPC request with optional delayed desktop layout snapshot refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHostIpcOp {
+    pub kind: HostIpcOpKind,
+    pub reload_desktop_after_ms: Option<u64>,
+    pub toast_on_success: bool,
+    pub custom_success_msg: Option<String>,
+}
+
+/// Result delivered from the background IPC worker thread back into [`ConsoleShell::on_host_ipc_result`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostIpcOpResult {
+    pub kind: HostIpcOpKind,
+    pub response: Option<ipc_client::IpcResponse>,
+    pub toast_on_success: bool,
+    pub custom_success_msg: Option<String>,
 }
 
 /// Window-level host command returned to the Win32 event loop in `main.rs`.
@@ -747,6 +780,7 @@ pub struct ConsoleShell {
     pub last_wallpaper_img: Option<DecodedImage>,
     zones_cursor: ZonesCursor,
     pending_bg_reload: Option<BgReloadKind>,
+    pending_host_ipc_ops: Vec<PendingHostIpcOp>,
 
     // Module 2: Settings Workspace 2.0 (Tab 9)
     pub settings_view: SettingsView,
@@ -954,6 +988,7 @@ impl ConsoleShell {
             last_wallpaper_img: None,
             zones_cursor: ZonesCursor::Arrow,
             pending_bg_reload: None,
+            pending_host_ipc_ops: Vec::new(),
             settings_view,
             pending_settings_runtime_refresh: true,
             beauty_view,
@@ -1284,12 +1319,22 @@ impl ConsoleShell {
         self.sync_search_filter();
     }
 
-    /// Queues a non-blocking background reload job (merging `DesktopOnly` + `WallpaperOnly` into `Full`).
+    /// Queues a non-blocking background reload job (merging orthogonal reload kinds cleanly).
     fn queue_bg_reload(&mut self, kind: BgReloadKind) {
         self.pending_bg_reload = match (self.pending_bg_reload, kind) {
             (None, k) => Some(k),
             (Some(BgReloadKind::Full), _) | (_, BgReloadKind::Full) => Some(BgReloadKind::Full),
             (Some(a), b) if a == b => Some(a),
+            (
+                Some(
+                    BgReloadKind::DesktopOnly
+                    | BgReloadKind::CustomWidgetsOnly
+                    | BgReloadKind::DesktopAndCustomWidgets,
+                ),
+                BgReloadKind::DesktopOnly
+                | BgReloadKind::CustomWidgetsOnly
+                | BgReloadKind::DesktopAndCustomWidgets,
+            ) => Some(BgReloadKind::DesktopAndCustomWidgets),
             (Some(_), _) => Some(BgReloadKind::Full),
         };
     }
@@ -1297,6 +1342,95 @@ impl ConsoleShell {
     /// Drains any pending background reload request for `main.rs` to spawn off-thread.
     pub fn take_pending_bg_reload(&mut self) -> Option<BgReloadKind> {
         self.pending_bg_reload.take()
+    }
+
+    /// Queues a non-blocking host IPC operation for `main.rs` to run off-thread.
+    fn queue_host_ipc_op(&mut self, op: PendingHostIpcOp) {
+        self.pending_host_ipc_ops.push(op);
+    }
+
+    /// Drains all queued host IPC operations for `main.rs` to execute off-thread.
+    pub fn take_pending_host_ipc_ops(&mut self) -> Vec<PendingHostIpcOp> {
+        std::mem::take(&mut self.pending_host_ipc_ops)
+    }
+
+    /// Processes the real [`ipc_client::IpcResponse`] returned from an off-thread host IPC call
+    /// and updates the status bar / toast host with clear user-facing feedback.
+    pub fn on_host_ipc_result(&mut self, result: HostIpcOpResult) {
+        let (op_label, default_ok_msg, default_err_msg) = match result.kind {
+            HostIpcOpKind::DaemonTrigger => (
+                "收散落并排布",
+                "已完成「收散落并排布」",
+                "「收散落并排布」执行失败",
+            ),
+            HostIpcOpKind::SyncZones => (
+                "同步分区布局",
+                "分区布局已同步至常驻宿主",
+                "同步分区布局失败",
+            ),
+            HostIpcOpKind::SyncZonesArrangeOnly => (
+                "仅排布图标",
+                "已完成「仅排布图标」",
+                "「仅排布图标」执行失败",
+            ),
+            HostIpcOpKind::RestoreIconLayout => (
+                "还原位置",
+                "已还原桌面图标位置",
+                "暂无可还原的桌面图标位置快照",
+            ),
+            HostIpcOpKind::ToggleSpatialEdit => (
+                "桌面 Alt+E 空间微调",
+                "已切换桌面 3D 空间微调模式 (Alt+E)",
+                "切换桌面空间微调模式失败",
+            ),
+            HostIpcOpKind::SyncBeauty => (
+                "同步桌面美化",
+                "桌面美化与浮条配置已同步",
+                "同步桌面美化配置失败",
+            ),
+            HostIpcOpKind::RefreshGlass => (
+                "刷新玻璃外观",
+                "玻璃边框外观已同步至桌面",
+                "刷新玻璃边框外观失败",
+            ),
+            HostIpcOpKind::RefreshTray => (
+                "刷新系统托盘",
+                "系统托盘状态已刷新",
+                "刷新系统托盘失败",
+            ),
+        };
+
+        match result.response {
+            Some(resp) if resp.ok => {
+                let raw = resp.message.trim();
+                let msg = if !raw.is_empty() && !is_terse_ipc_token(raw) {
+                    raw.to_string()
+                } else if let Some(custom) = result.custom_success_msg {
+                    custom
+                } else {
+                    default_ok_msg.to_string()
+                };
+                self.set_status(msg.clone());
+                if result.toast_on_success {
+                    self.toasts.push(msg, ToastKind::Success);
+                }
+            }
+            Some(resp) => {
+                let raw = resp.message.trim();
+                let msg = if !raw.is_empty() {
+                    raw.to_string()
+                } else {
+                    default_err_msg.to_string()
+                };
+                self.set_status(msg.clone());
+                self.toasts.push(msg, ToastKind::Warning);
+            }
+            None => {
+                let msg = format!("常驻宿主未运行或连接超时，无法执行「{op_label}」");
+                self.set_status(msg.clone());
+                self.toasts.push(msg, ToastKind::Warning);
+            }
+        }
     }
 
     /// Drains any pending Settings runtime status probe request for `main.rs` to spawn off-thread.
@@ -1347,7 +1481,7 @@ impl ConsoleShell {
             }
             Some(ConsoleTab::Beauty) => {
                 self.pending_settings_runtime_refresh = true;
-                self.queue_bg_reload(BgReloadKind::CustomWidgetsOnly);
+                self.queue_bg_reload(BgReloadKind::DesktopAndCustomWidgets);
             }
             Some(ConsoleTab::Wallpapers) => {
                 self.pending_wallpaper_scan = true;
@@ -1365,6 +1499,12 @@ impl ConsoleShell {
             Some(ConsoleTab::WidgetStudio) => {
                 self.pending_widget_packages_scan = true;
             }
+        }
+
+        // Whenever ZonesMap is currently active, always refresh DesktopLayoutSnapshot so any
+        // host-side widget, floating bar, or zone coordinate change mirrors immediately.
+        if self.active_tab == ConsoleTab::ZonesMap {
+            self.queue_bg_reload(BgReloadKind::DesktopOnly);
         }
     }
 
@@ -3597,52 +3737,59 @@ impl ConsoleShell {
     }
 
     fn activate_quick_action(&mut self, action: DesktopQuickAction, label: &str) {
-        let (cmd, act_arg, detail) = match action {
-            DesktopQuickAction::OrganizeAndArrange => (
-                "DaemonAction",
-                "trigger",
-                "已通知常驻宿主执行「收散落并排布」",
-            ),
-            DesktopQuickAction::ArrangeOnly => (
-                "SyncZones",
-                "arrange_only",
-                "已通知常驻宿主执行「仅排布图标」",
-            ),
-            DesktopQuickAction::RestoreIconLayout => (
-                "RestoreIconLayout",
-                "restore",
-                "已通知常驻宿主执行「还原位置」",
-            ),
+        let kind = match action {
+            DesktopQuickAction::OrganizeAndArrange => HostIpcOpKind::DaemonTrigger,
+            DesktopQuickAction::ArrangeOnly => HostIpcOpKind::SyncZonesArrangeOnly,
+            DesktopQuickAction::RestoreIconLayout => HostIpcOpKind::RestoreIconLayout,
         };
-        std::thread::spawn(move || {
-            let _ = ipc_client::trigger_host_action(cmd, act_arg);
+        self.queue_host_ipc_op(PendingHostIpcOp {
+            kind,
+            reload_desktop_after_ms: Some(220),
+            toast_on_success: true,
+            custom_success_msg: None,
         });
-        self.queue_bg_reload(BgReloadKind::DesktopOnly);
-        self.set_status(format!("快捷动作 {}: {}", label, detail));
-        self.toasts.push(detail, ToastKind::Info);
+        self.set_status(format!("正在通知常驻宿主执行「{label}」..."));
     }
 
     fn handle_zones_action(&mut self, action: ZonesAction) {
         match action {
             ZonesAction::None => {}
             ZonesAction::ConfigSavedSyncZones => {
-                std::thread::spawn(|| {
-                    let _ = ipc_client::sync_zones();
+                self.queue_host_ipc_op(PendingHostIpcOp {
+                    kind: HostIpcOpKind::SyncZones,
+                    reload_desktop_after_ms: Some(200),
+                    toast_on_success: false,
+                    custom_success_msg: None,
                 });
-                self.set_status("分区配置已保存并同步至常驻宿主");
+                self.set_status("分区配置已保存，正在同步至常驻宿主...");
+            }
+            ZonesAction::ConfigSavedSyncZonesWithToast(msg, kind) => {
+                self.queue_host_ipc_op(PendingHostIpcOp {
+                    kind: HostIpcOpKind::SyncZones,
+                    reload_desktop_after_ms: Some(200),
+                    toast_on_success: false,
+                    custom_success_msg: Some(msg.clone()),
+                });
+                self.set_status(msg.clone());
+                self.toasts.push(msg, kind);
             }
             ZonesAction::ConfigSavedSyncBeauty => {
-                std::thread::spawn(|| {
-                    let _ = ipc_client::sync_beauty();
+                self.queue_host_ipc_op(PendingHostIpcOp {
+                    kind: HostIpcOpKind::SyncBeauty,
+                    reload_desktop_after_ms: Some(200),
+                    toast_on_success: false,
+                    custom_success_msg: None,
                 });
-                self.set_status("桌面美化与浮条配置已保存并同步");
+                self.set_status("桌面美化与浮条配置已保存，正在同步...");
             }
             ZonesAction::ConfigSavedRefreshGlass => {
-                std::thread::spawn(|| {
-                    let _ = ipc_client::sync_zones();
-                    let _ = ipc_client::refresh_glass();
+                self.queue_host_ipc_op(PendingHostIpcOp {
+                    kind: HostIpcOpKind::RefreshGlass,
+                    reload_desktop_after_ms: Some(200),
+                    toast_on_success: false,
+                    custom_success_msg: None,
                 });
-                self.set_status("玻璃边框外观已更新并同步至桌面");
+                self.set_status("玻璃边框外观已更新，正在同步至桌面...");
             }
             ZonesAction::RequestReloadWallpaper => {
                 self.queue_bg_reload(BgReloadKind::WallpaperOnly);
@@ -3653,12 +3800,13 @@ impl ConsoleShell {
                 self.set_status("正在后台重新扫描桌面条目与分区成员...");
             }
             ZonesAction::RequestToggleSpatialEdit => {
-                std::thread::spawn(|| {
-                    let _ = ipc_client::toggle_spatial_edit();
+                self.queue_host_ipc_op(PendingHostIpcOp {
+                    kind: HostIpcOpKind::ToggleSpatialEdit,
+                    reload_desktop_after_ms: Some(180),
+                    toast_on_success: true,
+                    custom_success_msg: None,
                 });
-                self.set_status("已请求切换桌面实时空间框编辑模式");
-                self.toasts
-                    .push("已发送桌面实时编辑切换指令", ToastKind::Info);
+                self.set_status("正在请求切换桌面实时空间框编辑模式 (Alt+E)...");
             }
             ZonesAction::ShowToast(msg, kind) => {
                 self.set_status(msg.clone());
@@ -5458,13 +5606,31 @@ impl ConsoleShell {
             AutoWatchAction::TriggerDaemonNow => {
                 let resp = ipc_client::daemon_action("trigger");
                 self.pending_daemon_status_probe = true;
-                if resp.is_some() {
-                    self.set_status("已向后台守护发送立即整理指令");
-                    self.toasts
-                        .push("已触发后台守护立即整理", ToastKind::Success);
-                } else {
-                    self.toasts
-                        .push("常驻宿主未运行，无法触发后台守护", ToastKind::Warning);
+                match resp {
+                    Some(r) if r.ok => {
+                        let raw = r.message.trim();
+                        let msg = if !raw.is_empty() && !is_terse_ipc_token(raw) {
+                            raw.to_string()
+                        } else {
+                            "已触发后台守护立即整理".to_string()
+                        };
+                        self.set_status(msg.clone());
+                        self.toasts.push(msg, ToastKind::Success);
+                        self.queue_bg_reload(BgReloadKind::DesktopOnly);
+                    }
+                    Some(r) => {
+                        let msg = if !r.message.trim().is_empty() {
+                            r.message.trim().to_string()
+                        } else {
+                            "后台守护立即整理执行失败".to_string()
+                        };
+                        self.set_status(msg.clone());
+                        self.toasts.push(msg, ToastKind::Warning);
+                    }
+                    None => {
+                        self.toasts
+                            .push("常驻宿主未运行，无法触发后台守护", ToastKind::Warning);
+                    }
                 }
             }
             AutoWatchAction::RefreshDaemonStatus => {
@@ -7274,6 +7440,24 @@ fn draw_maximize_icon(
     }
 }
 
+/// Returns `true` for terse machine-style ASCII IPC acknowledgement tokens (e.g. `"ok"`,
+/// `"synced"`, `"queued"`) that should be replaced with friendly Chinese UI feedback.
+fn is_terse_ipc_token(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "ok" | "synced"
+            | "queued"
+            | "accepted"
+            | "done"
+            | "triggered"
+            | "arranged"
+            | "restored"
+            | "toggled"
+            | "refreshed"
+            | "success"
+    )
+}
+
 /// Spawns a single detached background thread to execute a batch of Settings IPC requests
 /// in strict FIFO order without ever blocking the Win32 UI thread.
 #[cfg_attr(test, allow(dead_code))]
@@ -8601,6 +8785,88 @@ mod tests {
             shell.take_pending_bg_reload(),
             Some(BgReloadKind::WallpaperOnly)
         );
+
+        let _ = std::fs::remove_file(cfg_path);
+    }
+
+    #[test]
+    fn host_refresh_notifications_and_desktop_quick_actions_wire_snapshot_and_toast_feedback() {
+        let mut shell = test_shell(ThemeMode::LumeDark, ConsoleTab::ZonesMap, "fix3_to_9");
+        let cfg_path = shell.config_store.path.clone();
+
+        // 1. RefreshTab(Beauty) must refresh both desktop layout snapshot AND custom widgets
+        let _ = shell.take_pending_bg_reload();
+        shell.reload_from_host_notification(Some(ConsoleTab::Beauty));
+        assert_eq!(
+            shell.take_pending_bg_reload(),
+            Some(BgReloadKind::DesktopAndCustomWidgets)
+        );
+
+        // 2. RefreshTab(Settings) while ZonesMap is active must still refresh DesktopOnly snapshot
+        shell.reload_from_host_notification(Some(ConsoleTab::Settings));
+        assert_eq!(
+            shell.take_pending_bg_reload(),
+            Some(BgReloadKind::DesktopOnly)
+        );
+
+        // 3. Three desktop quick actions queue typed HostIpcOpKind with delayed snapshot reload
+        //    (without premature synchronous DesktopOnly polling).
+        shell.activate_quick_action(DesktopQuickAction::OrganizeAndArrange, "收散落并排布");
+        shell.activate_quick_action(DesktopQuickAction::ArrangeOnly, "仅排布图标");
+        shell.activate_quick_action(DesktopQuickAction::RestoreIconLayout, "还原位置");
+        assert_eq!(shell.take_pending_bg_reload(), None);
+        let ops = shell.take_pending_host_ipc_ops();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].kind, HostIpcOpKind::DaemonTrigger);
+        assert_eq!(ops[1].kind, HostIpcOpKind::SyncZonesArrangeOnly);
+        assert_eq!(ops[2].kind, HostIpcOpKind::RestoreIconLayout);
+        assert!(ops.iter().all(|o| o.reload_desktop_after_ms.is_some() && o.toast_on_success));
+
+        // 4. ZonesAction::ConfigSavedSyncZonesWithToast & RequestToggleSpatialEdit queue delayed IPC ops
+        shell.handle_zones_action(ZonesAction::ConfigSavedSyncZonesWithToast(
+            "已执行双翼一键整理，正在同步桌面布局".to_string(),
+            ToastKind::Success,
+        ));
+        shell.handle_zones_action(ZonesAction::RequestToggleSpatialEdit);
+        let z_ops = shell.take_pending_host_ipc_ops();
+        assert_eq!(z_ops.len(), 2);
+        assert_eq!(z_ops[0].kind, HostIpcOpKind::SyncZones);
+        assert!(z_ops[0].reload_desktop_after_ms.is_some());
+        assert_eq!(z_ops[1].kind, HostIpcOpKind::ToggleSpatialEdit);
+        assert!(z_ops[1].toast_on_success);
+
+        // 5. on_host_ipc_result surfaces real host responses (ok, error message, and offline)
+        shell.on_host_ipc_result(HostIpcOpResult {
+            kind: HostIpcOpKind::RestoreIconLayout,
+            response: Some(ipc_client::IpcResponse {
+                ok: false,
+                message: "暂无可还原的桌面图标位置快照".to_string(),
+                payload_json: String::new(),
+            }),
+            toast_on_success: true,
+            custom_success_msg: None,
+        });
+        assert_eq!(shell.status_text, "暂无可还原的桌面图标位置快照");
+
+        shell.on_host_ipc_result(HostIpcOpResult {
+            kind: HostIpcOpKind::DaemonTrigger,
+            response: Some(ipc_client::IpcResponse {
+                ok: true,
+                message: "ok".to_string(),
+                payload_json: String::new(),
+            }),
+            toast_on_success: true,
+            custom_success_msg: None,
+        });
+        assert_eq!(shell.status_text, "已完成「收散落并排布」");
+
+        shell.on_host_ipc_result(HostIpcOpResult {
+            kind: HostIpcOpKind::ToggleSpatialEdit,
+            response: None,
+            toast_on_success: true,
+            custom_success_msg: None,
+        });
+        assert!(shell.status_text.contains("常驻宿主未运行或连接超时"));
 
         let _ = std::fs::remove_file(cfg_path);
     }

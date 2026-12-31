@@ -444,6 +444,31 @@ pub fn sync_zones() -> Option<IpcResponse> {
     send_request(&IpcRequest::new("SyncZones"), DEFAULT_IPC_TIMEOUT_MS)
 }
 
+fn build_sync_zones_arrange_only_request() -> IpcRequest {
+    IpcRequest::new("SyncZones").with_action("arrange_only")
+}
+
+/// Triggers host icon arrangement only (saves layout snapshot and arranges icons without
+/// altering zone geometry).
+pub fn sync_zones_arrange_only() -> Option<IpcResponse> {
+    send_request(
+        &build_sync_zones_arrange_only_request(),
+        DEFAULT_IPC_TIMEOUT_MS,
+    )
+}
+
+fn build_restore_icon_layout_request() -> IpcRequest {
+    IpcRequest::new("RestoreIconLayout").with_action("restore")
+}
+
+/// Requests the resident host to restore desktop icon positions from the last saved snapshot.
+pub fn restore_icon_layout() -> Option<IpcResponse> {
+    send_request(
+        &build_restore_icon_layout_request(),
+        DEFAULT_IPC_TIMEOUT_MS,
+    )
+}
+
 pub fn sync_beauty() -> Option<IpcResponse> {
     send_request(&IpcRequest::new("SyncBeauty"), DEFAULT_IPC_TIMEOUT_MS)
 }
@@ -836,8 +861,10 @@ mod tests {
             "DpiX": 1.25,
             "DpiY": 1.25,
             "Items": [
-                {"Id": "zone_dev", "Kind": "spatial_zone", "X": 16.0, "Y": 420.5, "W": 320.0, "H": 240.0},
-                {"Id": "clock", "Kind": "builtin_widget", "X": 820.0, "Y": 80.0, "W": 280.0, "H": 120.0}
+                {"Id": "spatial::dev", "Kind": "spatial_zone", "X": 16.0, "Y": 420.5, "W": 320.0, "H": 240.0},
+                {"Id": "widget:calendar", "Kind": "builtin_widget", "X": 820.0, "Y": 80.0, "W": 280.0, "H": 120.0},
+                {"Id": "system:floating_dock", "Kind": "system_reserved", "X": 600.0, "Y": 940.0, "W": 600.0, "H": 80.0},
+                {"Id": "custom_widget:weather_pro", "Kind": "custom_widget", "X": 1120.0, "Y": 120.0, "W": 240.0, "H": 140.0}
             ]
         }"#;
         let snap: DesktopLayoutSnapshot =
@@ -845,11 +872,16 @@ mod tests {
         assert!((snap.work_width - 1920.0).abs() < 1e-6);
         assert!((snap.work_height - 1032.0).abs() < 1e-6);
         assert!((snap.dpi_x - 1.25).abs() < 1e-6);
-        assert_eq!(snap.items.len(), 2);
-        assert_eq!(snap.items[0].id, "zone_dev");
+        assert_eq!(snap.items.len(), 4);
+        assert_eq!(snap.items[0].id, "spatial::dev");
         assert_eq!(snap.items[0].kind, "spatial_zone");
         assert!((snap.items[0].y - 420.5).abs() < 1e-6);
-        assert_eq!(snap.items[1].id, "clock");
+        assert_eq!(snap.items[1].id, "widget:calendar");
+        assert_eq!(snap.items[1].kind, "builtin_widget");
+        assert_eq!(snap.items[2].id, "system:floating_dock");
+        assert_eq!(snap.items[2].kind, "system_reserved");
+        assert_eq!(snap.items[3].id, "custom_widget:weather_pro");
+        assert_eq!(snap.items[3].kind, "custom_widget");
     }
 
     #[test]
@@ -973,6 +1005,22 @@ mod tests {
                 "LiveTopBar",
                 "reposition",
             ),
+            (
+                build_sync_zones_arrange_only_request(),
+                "SyncZones",
+                "arrange_only",
+            ),
+            (
+                build_restore_icon_layout_request(),
+                "RestoreIconLayout",
+                "restore",
+            ),
+            (
+                IpcRequest::new("ToggleSpatialEdit"),
+                "ToggleSpatialEdit",
+                "",
+            ),
+            (IpcRequest::new("RefreshTray"), "RefreshTray", ""),
             (
                 IpcRequest::new("QueryHotkeyStatus"),
                 "QueryHotkeyStatus",

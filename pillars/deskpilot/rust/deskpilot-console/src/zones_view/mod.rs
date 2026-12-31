@@ -109,19 +109,20 @@ pub(crate) struct BuiltinWidgetMeta {
     pub h: f64,
 }
 
+/// Built-in 12 desktop widgets aligned 1:1 with `deskpilot-host/src/widgets/base.rs::WidgetKind::ALL`.
 pub(crate) const BUILTIN_WIDGETS: [BuiltinWidgetMeta; 12] = [
     BuiltinWidgetMeta { id: "clock", key_prefix: "Clock", label: "时钟", default_x: 780.0, default_y: 96.0, w: 220.0, h: 112.0 },
-    BuiltinWidgetMeta { id: "weather", key_prefix: "Weather", label: "天气", default_x: 1020.0, default_y: 96.0, w: 200.0, h: 112.0 },
-    BuiltinWidgetMeta { id: "calendar", key_prefix: "Calendar", label: "日历", default_x: 780.0, default_y: 224.0, w: 220.0, h: 164.0 },
-    BuiltinWidgetMeta { id: "cpumem", key_prefix: "SystemMonitor", label: "性能监控", default_x: 1020.0, default_y: 224.0, w: 200.0, h: 118.0 },
-    BuiltinWidgetMeta { id: "netspeed", key_prefix: "NetSpeed", label: "网速监测", default_x: 1020.0, default_y: 356.0, w: 200.0, h: 74.0 },
-    BuiltinWidgetMeta { id: "todo", key_prefix: "Todo", label: "待办清单", default_x: 780.0, default_y: 404.0, w: 220.0, h: 170.0 },
-    BuiltinWidgetMeta { id: "media", key_prefix: "Media", label: "媒体控制", default_x: 1020.0, default_y: 446.0, w: 220.0, h: 106.0 },
-    BuiltinWidgetMeta { id: "note", key_prefix: "StickyNote", label: "便签", default_x: 780.0, default_y: 590.0, w: 200.0, h: 132.0 },
-    BuiltinWidgetMeta { id: "countdown", key_prefix: "Countdown", label: "倒数日", default_x: 1000.0, default_y: 590.0, w: 180.0, h: 104.0 },
-    BuiltinWidgetMeta { id: "quote", key_prefix: "DailyQuote", label: "每日一言", default_x: 780.0, default_y: 738.0, w: 260.0, h: 78.0 },
-    BuiltinWidgetMeta { id: "pomodoro", key_prefix: "Pomodoro", label: "番茄钟", default_x: 1056.0, default_y: 710.0, w: 170.0, h: 106.0 },
-    BuiltinWidgetMeta { id: "launcher", key_prefix: "QuickLaunch", label: "快捷启动", default_x: 820.0, default_y: 830.0, w: 240.0, h: 76.0 },
+    BuiltinWidgetMeta { id: "pomodoro", key_prefix: "Pomodoro", label: "番茄钟", default_x: 1020.0, default_y: 96.0, w: 200.0, h: 112.0 },
+    BuiltinWidgetMeta { id: "countdown", key_prefix: "Countdown", label: "倒数日", default_x: 780.0, default_y: 224.0, w: 200.0, h: 108.0 },
+    BuiltinWidgetMeta { id: "note", key_prefix: "Note", label: "便签", default_x: 1000.0, default_y: 224.0, w: 240.0, h: 150.0 },
+    BuiltinWidgetMeta { id: "spectrum", key_prefix: "Spectrum", label: "音频频谱", default_x: 780.0, default_y: 348.0, w: 280.0, h: 86.0 },
+    BuiltinWidgetMeta { id: "media", key_prefix: "Media", label: "媒体控制", default_x: 780.0, default_y: 450.0, w: 220.0, h: 112.0 },
+    BuiltinWidgetMeta { id: "calendar", key_prefix: "Calendar", label: "日历", default_x: 1020.0, default_y: 390.0, w: 220.0, h: 164.0 },
+    BuiltinWidgetMeta { id: "weather", key_prefix: "Weather", label: "天气", default_x: 780.0, default_y: 578.0, w: 200.0, h: 112.0 },
+    BuiltinWidgetMeta { id: "todo", key_prefix: "Todo", label: "待办清单", default_x: 1000.0, default_y: 570.0, w: 220.0, h: 170.0 },
+    BuiltinWidgetMeta { id: "almanac", key_prefix: "Almanac", label: "今日黄历", default_x: 780.0, default_y: 706.0, w: 220.0, h: 164.0 },
+    BuiltinWidgetMeta { id: "perf", key_prefix: "Perf", label: "性能监控", default_x: 1020.0, default_y: 756.0, w: 200.0, h: 118.0 },
+    BuiltinWidgetMeta { id: "photo", key_prefix: "Photo", label: "桌面相框", default_x: 1240.0, default_y: 96.0, w: 220.0, h: 164.0 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -133,6 +134,7 @@ pub(crate) const BUILTIN_WIDGETS: [BuiltinWidgetMeta; 12] = [
 pub enum ZonesAction {
     None,
     ConfigSavedSyncZones,
+    ConfigSavedSyncZonesWithToast(String, ToastKind),
     ConfigSavedSyncBeauty,
     ConfigSavedRefreshGlass,
     RequestReloadWallpaper,
@@ -356,6 +358,120 @@ pub(crate) enum InspectorBtn {
 // Pure Layout, Snap, Anti-Overlap & 8-Way Resize Functions
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Resolves a spatial zone or single-tile rectangle from a live host `DesktopLayoutSnapshot`.
+/// Compatible with both canonical host IDs (`"spatial::<zone_id>"`) and bare `<zone_id>`,
+/// with `Kind` in `{"spatial_zone", "single_tile", "zone", ""}`.
+pub fn find_snapshot_zone_rect(
+    snapshot: &DesktopLayoutSnapshot,
+    zone_id: &str,
+    work_w: f64,
+    work_h: f64,
+) -> Option<ZoneRectDip> {
+    snapshot
+        .items
+        .iter()
+        .find(|it| {
+            if it.w <= 10.0 || it.h <= 10.0 {
+                return false;
+            }
+            let kind_ok = it.kind.is_empty()
+                || it.kind.eq_ignore_ascii_case("spatial_zone")
+                || it.kind.eq_ignore_ascii_case("single_tile")
+                || it.kind.eq_ignore_ascii_case("zone");
+            if !kind_ok {
+                return false;
+            }
+            it.id.eq_ignore_ascii_case(zone_id)
+                || strip_prefix_ascii_ci(&it.id, "spatial::")
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(zone_id))
+        })
+        .map(|it| ZoneRectDip::new(it.x, it.y, it.w, it.h).clamp_in_work(work_w, work_h))
+}
+
+/// Resolves a system reserved surface (`TopBar` / `DynamicIsland` / `Dock`) from a host snapshot.
+/// Accepts canonical `"system:*"` IDs as well as legacy aliases when `Kind` is `"system_reserved"` or `""`.
+pub fn find_snapshot_system_rect(
+    snapshot: &DesktopLayoutSnapshot,
+    aliases: &[&str],
+    work_w: f64,
+    work_h: f64,
+) -> Option<ZoneRectDip> {
+    snapshot
+        .items
+        .iter()
+        .find(|it| {
+            if it.w <= 8.0 || it.h <= 8.0 {
+                return false;
+            }
+            let kind_ok = it.kind.is_empty() || it.kind.eq_ignore_ascii_case("system_reserved");
+            kind_ok && aliases.iter().any(|alias| it.id.eq_ignore_ascii_case(alias))
+        })
+        .map(|it| ZoneRectDip::new(it.x, it.y, it.w, it.h).clamp_in_work(work_w, work_h))
+}
+
+/// Resolves a built-in widget rectangle from a host snapshot.
+/// Compatible with both canonical `"widget:<id>"` and bare `<id>`, with `Kind` in `{"builtin_widget", ""}`.
+pub fn find_snapshot_builtin_widget_rect(
+    snapshot: &DesktopLayoutSnapshot,
+    widget_id: &str,
+    work_w: f64,
+    work_h: f64,
+) -> Option<ZoneRectDip> {
+    snapshot
+        .items
+        .iter()
+        .find(|it| {
+            if it.w <= 8.0 || it.h <= 8.0 {
+                return false;
+            }
+            let kind_ok = it.kind.is_empty() || it.kind.eq_ignore_ascii_case("builtin_widget");
+            if !kind_ok {
+                return false;
+            }
+            it.id.eq_ignore_ascii_case(widget_id)
+                || strip_prefix_ascii_ci(&it.id, "widget:")
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(widget_id))
+        })
+        .map(|it| ZoneRectDip::new(it.x, it.y, it.w, it.h).clamp_in_work(work_w, work_h))
+}
+
+/// Extracts all live `custom_widget` rectangles from a host snapshot so custom widgets
+/// are preserved and mirrored on the preview canvas.
+pub fn snapshot_custom_widget_rects(
+    snapshot: &DesktopLayoutSnapshot,
+    work_w: f64,
+    work_h: f64,
+) -> Vec<(String, ZoneRectDip)> {
+    snapshot
+        .items
+        .iter()
+        .filter(|it| it.kind.eq_ignore_ascii_case("custom_widget") && it.w > 8.0 && it.h > 8.0)
+        .map(|it| {
+            let label = strip_prefix_ascii_ci(&it.id, "custom_widget:")
+                .unwrap_or(&it.id)
+                .trim();
+            let display = if label.is_empty() {
+                "自定义组件".to_string()
+            } else {
+                label.to_string()
+            };
+            (
+                display,
+                ZoneRectDip::new(it.x, it.y, it.w, it.h).clamp_in_work(work_w, work_h),
+            )
+        })
+        .collect()
+}
+
 /// Computes a zone's logical desktop DIP rectangle with SSOT priority:
 /// 1. Explicit custom `FreeX/Y/W/H` when `CustomPosition == true`
 /// 2. Live `QueryDesktopLayout` host snapshot item
@@ -376,13 +492,8 @@ pub fn compute_zone_rect_dip(
     }
 
     if let Some(snap) = snapshot {
-        if let Some(item) = snap.items.iter().find(|it| {
-            it.id.eq_ignore_ascii_case(&zone.id)
-                && (it.kind.is_empty() || it.kind.eq_ignore_ascii_case("zone"))
-                && it.w > 10.0
-                && it.h > 10.0
-        }) {
-            return ZoneRectDip::new(item.x, item.y, item.w, item.h).clamp_in_work(work_w, work_h);
+        if let Some(rect) = find_snapshot_zone_rect(snap, &zone.id, work_w, work_h) {
+            return rect;
         }
     }
 
@@ -1400,5 +1511,203 @@ mod tests {
         assert!(view.has_active_animations());
         assert!(view.step_animation(0.016));
         assert!(view.inspector_scroll.scroll_y > 0.0);
+    }
+
+    #[test]
+    fn builtin_widgets_align_1to1_with_host_widget_kind_all() {
+        let expected: [(&str, &str); 12] = [
+            ("clock", "Clock"),
+            ("pomodoro", "Pomodoro"),
+            ("countdown", "Countdown"),
+            ("note", "Note"),
+            ("spectrum", "Spectrum"),
+            ("media", "Media"),
+            ("calendar", "Calendar"),
+            ("weather", "Weather"),
+            ("todo", "Todo"),
+            ("almanac", "Almanac"),
+            ("perf", "Perf"),
+            ("photo", "Photo"),
+        ];
+        assert_eq!(BUILTIN_WIDGETS.len(), expected.len());
+        for (meta, (exp_id, exp_prefix)) in BUILTIN_WIDGETS.iter().zip(expected.iter()) {
+            assert_eq!(meta.id, *exp_id);
+            assert_eq!(meta.key_prefix, *exp_prefix);
+            assert!(!meta.label.trim().is_empty());
+            assert!(meta.w > 20.0 && meta.h > 20.0);
+        }
+    }
+
+    #[test]
+    fn snapshot_protocol_resolves_spatial_system_builtin_and_custom_widgets() {
+        use crate::ipc_client::DesktopLayoutItem;
+
+        let snap = DesktopLayoutSnapshot {
+            work_width: 1920.0,
+            work_height: 1040.0,
+            dpi_x: 1.25,
+            dpi_y: 1.25,
+            items: vec![
+                DesktopLayoutItem {
+                    id: "spatial::dev".to_string(),
+                    kind: "spatial_zone".to_string(),
+                    x: 24.0,
+                    y: 420.0,
+                    w: 360.0,
+                    h: 260.0,
+                },
+                DesktopLayoutItem {
+                    id: "spatial::tile_app".to_string(),
+                    kind: "single_tile".to_string(),
+                    x: 420.0,
+                    y: 120.0,
+                    w: 120.0,
+                    h: 120.0,
+                },
+                DesktopLayoutItem {
+                    id: "system:top_capsule".to_string(),
+                    kind: "system_reserved".to_string(),
+                    x: 700.0,
+                    y: 12.0,
+                    w: 520.0,
+                    h: 44.0,
+                },
+                DesktopLayoutItem {
+                    id: "system:dynamic_island".to_string(),
+                    kind: "system_reserved".to_string(),
+                    x: 840.0,
+                    y: 8.0,
+                    w: 240.0,
+                    h: 36.0,
+                },
+                DesktopLayoutItem {
+                    id: "system:floating_dock".to_string(),
+                    kind: "system_reserved".to_string(),
+                    x: 610.0,
+                    y: 960.0,
+                    w: 700.0,
+                    h: 68.0,
+                },
+                DesktopLayoutItem {
+                    id: "widget:calendar".to_string(),
+                    kind: "builtin_widget".to_string(),
+                    x: 1010.0,
+                    y: 220.0,
+                    w: 260.0,
+                    h: 180.0,
+                },
+                DesktopLayoutItem {
+                    id: "widget:note".to_string(),
+                    kind: "builtin_widget".to_string(),
+                    x: 1010.0,
+                    y: 420.0,
+                    w: 240.0,
+                    h: 150.0,
+                },
+                DesktopLayoutItem {
+                    id: "custom_widget:zen_quote".to_string(),
+                    kind: "custom_widget".to_string(),
+                    x: 1300.0,
+                    y: 200.0,
+                    w: 280.0,
+                    h: 110.0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Spatial zone & single tile matching
+        let dev_zone = ZoneModel {
+            id: "dev".to_string(),
+            ..Default::default()
+        };
+        let dev_rect = compute_zone_rect_dip(&dev_zone, 1920.0, 1040.0, Some(&snap));
+        assert!((dev_rect.x - 24.0).abs() < 1e-4);
+        assert!((dev_rect.w - 360.0).abs() < 1e-4);
+
+        let tile_rect =
+            find_snapshot_zone_rect(&snap, "TILE_APP", 1920.0, 1040.0).expect("single_tile");
+        assert!((tile_rect.x - 420.0).abs() < 1e-4);
+
+        // System reserved surfaces
+        let top = find_snapshot_system_rect(
+            &snap,
+            &["system:top_capsule", "top_system_bar", "topbar"],
+            1920.0,
+            1040.0,
+        )
+        .expect("top_capsule");
+        assert!((top.w - 520.0).abs() < 1e-4);
+
+        let island = find_snapshot_system_rect(
+            &snap,
+            &["system:dynamic_island", "dynamic_island", "island"],
+            1920.0,
+            1040.0,
+        )
+        .expect("dynamic_island");
+        assert!((island.w - 240.0).abs() < 1e-4);
+
+        let dock = find_snapshot_system_rect(
+            &snap,
+            &["system:floating_dock", "dock"],
+            1920.0,
+            1040.0,
+        )
+        .expect("floating_dock");
+        assert!((dock.y - 960.0).abs() < 1e-4);
+
+        // Builtin widgets ("widget:<id>" prefix & legacy bare ID)
+        let cal = find_snapshot_builtin_widget_rect(&snap, "calendar", 1920.0, 1040.0)
+            .expect("widget:calendar");
+        assert!((cal.x - 1010.0).abs() < 1e-4);
+        let note = find_snapshot_builtin_widget_rect(&snap, "note", 1920.0, 1040.0)
+            .expect("widget:note");
+        assert!((note.y - 420.0).abs() < 1e-4);
+
+        // Custom widgets preserved
+        let customs = snapshot_custom_widget_rects(&snap, 1920.0, 1040.0);
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0].0, "zen_quote");
+        assert!((customs[0].1.x - 1300.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn auto_adapt_and_wing_auto_toolbar_buttons_persist_and_emit_sync_feedback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "deskpilot_zones_toolbar_test_{}.json",
+            std::process::id()
+        ));
+        let mut store = ConfigStore::load_from(tmp.clone());
+        store.reset_zones_to_default();
+        store.set_bool("AutoAdaptLayout", true);
+
+        let mut view = ZonesView::new(&store);
+        let act = view.exec_toolbar_btn(ToolbarBtn::AutoAdapt, &mut store);
+        assert!(!store.get_bool("AutoAdaptLayout", true));
+        assert!(matches!(
+            act,
+            ZonesAction::ConfigSavedSyncZonesWithToast(_, ToastKind::Info)
+        ));
+
+        let mut dev = store.zones().into_iter().find(|z| z.id == "dev").unwrap();
+        dev.custom_position = true;
+        dev.free_x = Some(120.0);
+        dev.free_y = Some(120.0);
+        dev.free_w = Some(300.0);
+        dev.free_h = Some(200.0);
+        store.upsert_zone(&dev);
+
+        let wing_act = view.exec_toolbar_btn(ToolbarBtn::WingAuto, &mut store);
+        assert!(matches!(
+            wing_act,
+            ZonesAction::ConfigSavedSyncZonesWithToast(_, ToastKind::Success)
+        ));
+        let after = store.zones().into_iter().find(|z| z.id == "dev").unwrap();
+        assert!(!after.custom_position);
+        assert_eq!(after.free_x, None);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("json.bak"));
     }
 }

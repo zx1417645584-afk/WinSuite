@@ -125,6 +125,19 @@ fn toggle_bento_edit_mode_all(host_hwnd: usize) {
     set_bento_edit_mode_all(host_hwnd, next);
 }
 
+fn should_auto_adapt_layout() -> bool {
+    config::try_load_host_config(None)
+        .map(|c| c.auto_adapt_layout)
+        .unwrap_or_else(|| {
+            HOST_UI.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .map(|st| st.last_cfg.auto_adapt_layout)
+                    .unwrap_or(true)
+            })
+        })
+}
+
 unsafe fn show_tray_context_menu(hwnd: HWND) {
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -139,6 +152,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         (0, ""),
         (CMD_OPEN_SEARCH, "全局秒搜"),
         (CMD_OPEN_CLIPBOARD, "剪贴板历史"),
+        (CMD_OPEN_BOOKMARKS, "全局书签 (Alt+B)"),
         (CMD_TOGGLE_ICONS, "显隐桌面图标"),
         (0, ""),
         (CMD_EXIT, "退出 DeskPilot Host"),
@@ -183,6 +197,27 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
             if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
                 let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
                 handle_raw_mouse_click(flags);
+                if (flags & RI_MOUSE_WHEEL) != 0 {
+                    let wheel_delta =
+                        unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonData } as i16;
+                    let shift_down =
+                        unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 };
+                    let ctrl_down =
+                        unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
+                    let alt_down =
+                        unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+                    if shift_down && !ctrl_down && !alt_down && wheel_delta != 0 {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if unsafe { GetCursorPos(&mut pt) } != 0
+                            && desktop::is_point_on_desktop_surface_sync(pt)
+                        {
+                            let _ = spatial_zones::pager::handle_shift_wheel_on_desktop(
+                                wheel_delta,
+                                hwnd as usize,
+                            );
+                        }
+                    }
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -220,6 +255,9 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                     let m = config::probe_desktop_metrics();
                     clipboard::ClipboardManager::toggle_overlay(&m);
                 }
+                CMD_OPEN_BOOKMARKS => {
+                    bookmarks::BookmarkDrawerManager::toggle_at_cursor();
+                }
                 CMD_EXIT => {
                     unsafe { PostMessageW(hwnd, WM_REQUEST_EXIT, 0, 0) };
                 }
@@ -252,6 +290,21 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                         sync_bento_edit_esc_hotkey(hwnd as usize, false);
                     }
                 }
+                HOTKEY_PAGE_PREV => {
+                    let ov = HOST_UI.with(|cell| {
+                        cell.try_borrow().ok().is_none_or(|st| st.overlays_visible)
+                    });
+                    spatial_zones::DesktopPagerManager::switch_relative(-1, true, ov);
+                }
+                HOTKEY_PAGE_NEXT => {
+                    let ov = HOST_UI.with(|cell| {
+                        cell.try_borrow().ok().is_none_or(|st| st.overlays_visible)
+                    });
+                    spatial_zones::DesktopPagerManager::switch_relative(1, true, ov);
+                }
+                HOTKEY_BOOKMARK_DRAWER => {
+                    bookmarks::BookmarkDrawerManager::toggle_at_cursor();
+                }
                 _ => {}
             }
             schedule_idle_gfx_trim(hwnd);
@@ -259,6 +312,19 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
         }
         spatial_zones::WM_HOST_TOGGLE_BENTO_EDIT => {
             toggle_bento_edit_mode_all(hwnd as usize);
+            schedule_idle_gfx_trim(hwnd);
+            0
+        }
+        spatial_zones::WM_HOST_PAGE_SWITCH => {
+            let ov = HOST_UI.with(|cell| {
+                cell.try_borrow().ok().is_none_or(|st| st.overlays_visible)
+            });
+            match wparam {
+                0 => spatial_zones::DesktopPagerManager::switch_relative(lparam as i32, false, ov),
+                1 => spatial_zones::DesktopPagerManager::switch_relative(lparam as i32, true, ov),
+                2 => spatial_zones::DesktopPagerManager::switch_to_page(lparam as u8, ov),
+                _ => {}
+            }
             schedule_idle_gfx_trim(hwnd);
             0
         }
@@ -373,7 +439,7 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
         WM_DESKTOP_UI_REFRESH => {
             spatial_zones::SpatialZoneManager::invalidate_scan();
             organizer::OrganizerManager::invalidate_scan();
-            unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, 0, 0) };
+            unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0) };
             0
         }
         WM_CLIPBOARDUPDATE => {
@@ -404,12 +470,15 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                 if let Some(smtc) = smtc_opt.as_ref() {
                     let lv = config::find_desktop_listview();
                     let live = smtc.read_desktop_icons(lv);
+                    if !live.is_empty() && !has_desktop_icon_snapshot() {
+                        save_desktop_icon_snapshot_from_live(&live);
+                    }
                     let metrics = config::probe_desktop_metrics_with_icons(&live);
                     let _ = zones::arrange_icons_into_zones(&cfg, &metrics, smtc, true);
                 }
             }
             if (cfg.spatial_fold_enabled && cfg.show_zone_frames) || cfg.organizer.enabled {
-                unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, 0, 0) };
+                unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0) };
             }
             ipc::notify_console_host_refresh("watcher");
             if n > 0 {
@@ -422,13 +491,162 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
             0
         }
         WM_DAEMON_TRIGGER => {
-            HOST_UI.with(|cell| {
-                if let Ok(st) = cell.try_borrow() {
-                    if let Some(w) = st.watcher.as_ref() {
-                        w.trigger_check_now();
+            // Manual 「收散落并排布」: ignores AutoWatch.Enabled, captures icon restore snapshot,
+            // scans both loose files & folders for rule-based archiving, then runs full icon arrange.
+            let cfg = config::load_host_config(None);
+            let smtc_opt = HOST_UI.with(|cell| cell.try_borrow().ok().and_then(|st| st.smtc.clone()));
+            let live_before = smtc_opt
+                .as_ref()
+                .map(|smtc| smtc.read_desktop_icons(config::find_desktop_listview()))
+                .unwrap_or_default();
+
+            let report = watcher::run_manual_desktop_organize(|path| {
+                cfg.is_pinned_single_tile(path)
+                    || cfg
+                        .manual_zone_overrides
+                        .contains_key(&config::normalize_desktop_item_path(path))
+            });
+            if !report.archived_names.is_empty() {
+                HOST_UI.with(|cell| {
+                    if let Ok(st) = cell.try_borrow() {
+                        if let Some(w) = st.watcher.as_ref() {
+                            w.record_manual_archive(&report.archived_names);
+                        }
+                    }
+                });
+            }
+
+            spatial_zones::SpatialZoneManager::invalidate_scan();
+            organizer::OrganizerManager::invalidate_scan();
+
+            let mut moved_icons = 0usize;
+            if let Some(smtc) = smtc_opt.as_ref() {
+                let lv = config::find_desktop_listview();
+                let live_after = smtc.read_desktop_icons(lv);
+                let metrics = config::probe_desktop_metrics_with_icons(&live_after);
+                moved_icons = zones::arrange_icons_into_zones(&cfg, &metrics, smtc, false);
+                if !live_before.is_empty()
+                    && (report.archived_files > 0 || moved_icons > 0 || !has_desktop_icon_snapshot())
+                {
+                    save_desktop_icon_snapshot_from_live(&live_before);
+                }
+            }
+
+            let scanned_total = report.scanned_files + report.scanned_folders;
+            let summary = if report.archived_files > 0 && moved_icons > 0 {
+                format!(
+                    "已归档 {} 个散落文件，并全量排布 {} 个桌面图标",
+                    report.archived_files, moved_icons
+                )
+            } else if report.archived_files > 0 {
+                format!(
+                    "已归档 {} 个散落文件，桌面图标已全量整理对齐",
+                    report.archived_files
+                )
+            } else if moved_icons > 0 {
+                format!(
+                    "已全量排布 {} 个桌面图标（扫描 {} 文件 / {} 文件夹）",
+                    moved_icons, report.scanned_files, report.scanned_folders
+                )
+            } else if scanned_total > 0 {
+                format!(
+                    "桌面图标已全量整理对齐（已检查 {} 项，无需移动）",
+                    scanned_total
+                )
+            } else {
+                "桌面图标已全量整理对齐".to_string()
+            };
+            island::DynamicIslandManager::show_alert("DeskPilot 一键整理", &summary, 4200);
+            unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0) };
+            0
+        }
+        WM_ARRANGE_ONLY => {
+            let cfg = config::load_host_config(None);
+            let smtc_opt = HOST_UI.with(|cell| cell.try_borrow().ok().and_then(|st| st.smtc.clone()));
+            if let Some(smtc) = smtc_opt.as_ref() {
+                let lv = config::find_desktop_listview();
+                let live_before = smtc.read_desktop_icons(lv);
+                let metrics = config::probe_desktop_metrics_with_icons(&live_before);
+                let moved = zones::arrange_icons_into_zones(&cfg, &metrics, smtc, false);
+                if !live_before.is_empty() && (moved > 0 || !has_desktop_icon_snapshot()) {
+                    save_desktop_icon_snapshot_from_live(&live_before);
+                }
+                spatial_zones::SpatialZoneManager::invalidate_scan();
+                organizer::OrganizerManager::invalidate_scan();
+                let msg_text = if moved > 0 {
+                    format!("已按现有分区重排 {} 个桌面图标", moved)
+                } else {
+                    "桌面图标已按现有分区对齐（无需移动）".to_string()
+                };
+                island::DynamicIslandManager::show_alert("DeskPilot 仅排布图标", &msg_text, 3800);
+                ipc::notify_console_child("RefreshTab", "0");
+            } else {
+                island::DynamicIslandManager::show_alert(
+                    "DeskPilot 仅排布图标",
+                    "桌面图标引擎尚未就绪，请稍后重试",
+                    3200,
+                );
+            }
+            0
+        }
+        WM_RESTORE_ICON_LAYOUT => {
+            let smtc_opt = HOST_UI.with(|cell| cell.try_borrow().ok().and_then(|st| st.smtc.clone()));
+            if let Some(smtc) = smtc_opt.as_ref() {
+                match restore_desktop_icon_snapshot(smtc) {
+                    Some(res) => {
+                        let msg_text = if res.moved_count > 0 {
+                            format!("已成功还原 {} 个桌面图标位置", res.moved_count)
+                        } else if res.matched_count > 0 {
+                            format!(
+                                "桌面图标已在快照位置（匹配 {} 项，无需移动）",
+                                res.matched_count
+                            )
+                        } else {
+                            "未找到与快照匹配的桌面图标".to_string()
+                        };
+                        island::DynamicIslandManager::show_alert(
+                            "DeskPilot 还原位置",
+                            &msg_text,
+                            3800,
+                        );
+                        if res.moved_count > 0 {
+                            unsafe {
+                                PostMessageW(
+                                    hwnd,
+                                    WM_SYNC_OVERLAYS,
+                                    SYNC_OVERLAYS_NOTIFY_CONSOLE,
+                                    0,
+                                );
+                            }
+                        } else {
+                            ipc::notify_console_child("RefreshTab", "0");
+                        }
+                    }
+                    None => {
+                        island::DynamicIslandManager::show_alert(
+                            "DeskPilot 还原位置",
+                            "暂无可还原的图标位置快照",
+                            3600,
+                        );
                     }
                 }
-            });
+            } else {
+                island::DynamicIslandManager::show_alert(
+                    "DeskPilot 还原位置",
+                    "桌面图标引擎尚未就绪，请稍后重试",
+                    3200,
+                );
+            }
+            0
+        }
+        WM_TOGGLE_SPATIAL_EDIT => {
+            toggle_bento_edit_mode_all(hwnd as usize);
+            schedule_idle_gfx_trim(hwnd);
+            0
+        }
+        WM_REFRESH_TRAY => {
+            let _ = ensure_tray_icon_registered(hwnd, true);
+            schedule_tray_ensure_timer(hwnd);
             0
         }
         WM_INIT_ASYNC => {
@@ -518,6 +736,9 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
         }
         WM_SYNC_OVERLAYS => {
             sync_native_overlays();
+            if wparam == SYNC_OVERLAYS_NOTIFY_CONSOLE {
+                ipc::notify_console_child("RefreshTab", "0");
+            }
             let need_wp = HOST_UI.with(|cell| {
                 cell.try_borrow().ok().is_some_and(|st| st.wallpaper.is_none())
             });
@@ -570,6 +791,7 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                     crate::desktop_layout::trim_magnetic_seams_if_hidden();
                     crate::dock::trim_idle_scratch();
                     crate::topbar_capsule::trim_idle_scratch();
+                    crate::bookmarks::BookmarkDrawerManager::trim_idle_scratch();
                     unsafe {
                         let heap = windows_sys::Win32::System::Memory::GetProcessHeap();
                         if !heap.is_null() {
@@ -690,7 +912,7 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                 }
                 if !glass::is_user_interacting() {
                     unsafe {
-                        PostMessageW(hwnd, WM_SYNC_OVERLAYS, 0, 0);
+                        PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0);
                     }
                 } else {
                     unsafe {
@@ -842,12 +1064,19 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                         true,
                     );
                 }
-            } else if wparam == SPI_SETWORKAREA {
-                unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, 0, 0) };
+            } else if wparam == SPI_SETWORKAREA && should_auto_adapt_layout() {
+                unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0) };
             }
             0
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_THEMECHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            let _ = ensure_tray_icon_registered(hwnd, false);
+            if should_auto_adapt_layout() {
+                unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, SYNC_OVERLAYS_NOTIFY_CONSOLE, 0) };
+            }
+            0
+        }
+        WM_THEMECHANGED => {
             let _ = ensure_tray_icon_registered(hwnd, false);
             unsafe { PostMessageW(hwnd, WM_SYNC_OVERLAYS, 0, 0) };
             0
@@ -918,6 +1147,9 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
             unsafe {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_BENTO_EDIT);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_BENTO_EDIT_ESC);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_PAGE_PREV);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_PAGE_NEXT);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_BOOKMARK_DRAWER);
             }
             // Gracefully shut down any open on-demand `.NET 8 --console-host` child window
             let _ = ipc::send_pipe_json(
@@ -925,6 +1157,7 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                 "{\"Command\":\"ExitAll\"}\n",
                 120,
             );
+            spatial_zones::DesktopPagerManager::destroy();
             spatial_zones::SpatialZoneManager::destroy();
             HOST_UI.with(|cell| {
                 if let Ok(mut st) = cell.try_borrow_mut() {
@@ -952,6 +1185,7 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
             launchpad::LaunchpadManager::destroy();
             quick_search::QuickSearchManager::destroy();
             clipboard::ClipboardManager::destroy();
+            bookmarks::BookmarkDrawerManager::destroy();
             custom_widget::CustomWidgetManager::destroy();
             widgets::WidgetsManager::destroy();
             organizer::OrganizerManager::destroy();
@@ -992,7 +1226,9 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
         WM_DESTROY => {
             spatial_zones::set_edit_mode(false);
             desktop_layout::destroy_magnetic_seams();
+            spatial_zones::DesktopPagerManager::destroy();
             spatial_zones::SpatialZoneManager::destroy();
+            bookmarks::BookmarkDrawerManager::destroy();
             HOST_UI.with(|cell| {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.tuner.destroy();
@@ -1020,6 +1256,9 @@ pub(super) unsafe extern "system" fn host_wnd_proc(
                 UnregisterHotKey(hwnd, HOTKEY_DOCK_SUMMON);
                 UnregisterHotKey(hwnd, HOTKEY_BENTO_EDIT);
                 UnregisterHotKey(hwnd, HOTKEY_BENTO_EDIT_ESC);
+                UnregisterHotKey(hwnd, HOTKEY_PAGE_PREV);
+                UnregisterHotKey(hwnd, HOTKEY_PAGE_NEXT);
+                UnregisterHotKey(hwnd, HOTKEY_BOOKMARK_DRAWER);
             }
             let rid = RAWINPUTDEVICE {
                 usUsagePage: 0x01,

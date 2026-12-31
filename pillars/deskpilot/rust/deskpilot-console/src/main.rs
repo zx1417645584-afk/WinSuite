@@ -77,7 +77,8 @@ use deskpilot_console::ipc_client::{
     DesktopLayoutSnapshot, HotkeyStatusSnapshot, IpcResponse, NativeWallpaperStats,
     console_child_pipe_name, console_host_mutex_name, daemon_action, forward_to_existing_console,
     ping_resident_host, query_desktop_layout, query_hotkey_status, query_native_wallpaper_stats,
-    send_exit_all_to_resident,
+    refresh_glass, refresh_tray, restore_icon_layout, send_exit_all_to_resident, sync_beauty,
+    sync_zones, sync_zones_arrange_only, toggle_spatial_edit,
 };
 use deskpilot_console::ipc_server::{ConsoleIpcCommand, ConsoleIpcServer};
 use deskpilot_console::layout::{ConsoleTab, DEFAULT_WIN_H, DEFAULT_WIN_W, MIN_WIN_H, MIN_WIN_W};
@@ -85,9 +86,9 @@ use deskpilot_console::maintenance_store::{self, SoftwareMoveProgress};
 use deskpilot_console::renderer::{D2DRenderer, FrameStatus};
 use deskpilot_console::settings_view::SettingsRuntimeStatus;
 use deskpilot_console::shell::{
-    BgReloadKind, CleanupOpDone, CleanupScanPayload, ConsoleShell, MaintOpDone, MaintScanPayload,
-    PendingCleanupOp, PendingMaintOp, PendingMaintScan, PendingWorkshopOp, ShellCommand,
-    ShellCursor, WorkshopOpDone,
+    BgReloadKind, CleanupOpDone, CleanupScanPayload, ConsoleShell, HostIpcOpKind, HostIpcOpResult,
+    MaintOpDone, MaintScanPayload, PendingCleanupOp, PendingHostIpcOp, PendingMaintOp,
+    PendingMaintScan, PendingWorkshopOp, ShellCommand, ShellCursor, WorkshopOpDone,
 };
 use deskpilot_console::theme::ThemeMode;
 use deskpilot_console::wallpaper_store::{
@@ -133,6 +134,7 @@ const WM_APP_AI_DIAG_DONE: u32 = WM_APP + 30;
 const WM_APP_WIDGET_PACKAGES: u32 = WM_APP + 31;
 const WM_APP_WIDGET_GEN_DONE: u32 = WM_APP + 32;
 const WM_APP_IPC_CMD: u32 = WM_APP + 33;
+const WM_APP_HOST_IPC_RESULT: u32 = WM_APP + 34;
 
 const RUST_HOST_MUTEX_NAME: &str = "DeskPilot_RustHost_SingleInstance";
 
@@ -519,7 +521,7 @@ fn spawn_bg_load(hwnd: HWND, kind: BgReloadKind) {
         let (entries, snapshot, wallpaper_img, custom_widgets) = match kind {
             BgReloadKind::Full => {
                 let store = ConfigStore::load_default();
-                let snap = query_desktop_layout(150);
+                let snap = query_desktop_layout(200);
                 let list = scan_desktop_entries(&store);
                 let wp = capture_or_resolve_wallpaper_960(&store);
                 let cw = scan_custom_widgets();
@@ -527,7 +529,7 @@ fn spawn_bg_load(hwnd: HWND, kind: BgReloadKind) {
             }
             BgReloadKind::DesktopOnly => {
                 let store = ConfigStore::load_default();
-                let snap = query_desktop_layout(150);
+                let snap = query_desktop_layout(200);
                 let list = scan_desktop_entries(&store);
                 (Some(list), Some(snap), None, None)
             }
@@ -539,6 +541,13 @@ fn spawn_bg_load(hwnd: HWND, kind: BgReloadKind) {
             BgReloadKind::CustomWidgetsOnly => {
                 let cw = scan_custom_widgets();
                 (None, None, None, Some(cw))
+            }
+            BgReloadKind::DesktopAndCustomWidgets => {
+                let store = ConfigStore::load_default();
+                let snap = query_desktop_layout(200);
+                let list = scan_desktop_entries(&store);
+                let cw = scan_custom_widgets();
+                (Some(list), Some(snap), None, Some(cw))
             }
         };
 
@@ -560,6 +569,61 @@ fn spawn_bg_load(hwnd: HWND, kind: BgReloadKind) {
         if post_res.is_err() {
             unsafe {
                 drop(Box::from_raw(raw_ptr));
+            }
+        }
+    });
+}
+
+/// Spawns a non-blocking worker thread to execute a typed host IPC command, post the real
+/// [`IpcResponse`] back to the UI thread for accurate Toast/status feedback, and (when requested)
+/// perform a delayed `QueryDesktopLayout` fallback refresh after the host finishes async overlay sync.
+fn spawn_host_ipc_op(hwnd: HWND, op: PendingHostIpcOp) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let response = match op.kind {
+            HostIpcOpKind::DaemonTrigger => daemon_action("trigger"),
+            HostIpcOpKind::SyncZones => sync_zones(),
+            HostIpcOpKind::SyncZonesArrangeOnly => sync_zones_arrange_only(),
+            HostIpcOpKind::RestoreIconLayout => restore_icon_layout(),
+            HostIpcOpKind::ToggleSpatialEdit => toggle_spatial_edit(),
+            HostIpcOpKind::SyncBeauty => sync_beauty(),
+            HostIpcOpKind::RefreshGlass => {
+                let z = sync_zones();
+                let g = refresh_glass();
+                g.or(z)
+            }
+            HostIpcOpKind::RefreshTray => refresh_tray(),
+        };
+        let ok = response.as_ref().is_some_and(|r| r.ok);
+        post_boxed(
+            hwnd_raw,
+            WM_APP_HOST_IPC_RESULT,
+            HostIpcOpResult {
+                kind: op.kind,
+                response,
+                toast_on_success: op.toast_on_success,
+                custom_success_msg: op.custom_success_msg,
+            },
+        );
+
+        if ok {
+            if let Some(delay_ms) = op.reload_desktop_after_ms {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                let store = ConfigStore::load_default();
+                let snap = query_desktop_layout(200);
+                let list = scan_desktop_entries(&store);
+                post_boxed(
+                    hwnd_raw,
+                    WM_APP_BG_LOADED,
+                    BgLoadResult {
+                        entries: Some(list),
+                        snapshot: Some(snap),
+                        wallpaper_img: None,
+                        custom_widgets: None,
+                    },
+                );
             }
         }
     });
@@ -1565,6 +1629,9 @@ impl AppState {
     fn flush_bg_reloads(&mut self, hwnd: HWND) {
         if let Some(kind) = self.shell.take_pending_bg_reload() {
             spawn_bg_load(hwnd, kind);
+        }
+        for op in self.shell.take_pending_host_ipc_ops() {
+            spawn_host_ipc_op(hwnd, op);
         }
         if self.shell.take_pending_settings_runtime_refresh() {
             spawn_settings_runtime_probe(hwnd, 160);
@@ -2764,6 +2831,17 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ConsoleIpcCommand::Ping | ConsoleIpcCommand::Unknown(_) => {}
                 }
+            }
+            LRESULT(0)
+        }
+        WM_APP_HOST_IPC_RESULT => {
+            let raw_ptr = lparam.0 as *mut HostIpcOpResult;
+            if !raw_ptr.is_null() {
+                let res = unsafe { *Box::from_raw(raw_ptr) };
+                app.shell.on_host_ipc_result(res);
+                app.flush_bg_reloads(hwnd);
+                app.sync_timers(hwnd);
+                request_repaint(hwnd);
             }
             LRESULT(0)
         }

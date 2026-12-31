@@ -621,7 +621,9 @@ pub fn build_dcomp_wing_fold_matrix(
 }
 
 /// Computes symmetric integer pixel padding `(pad_x, pad_y)` needed around a card at
-/// `(card_left, card_top, card_w, card_h)` under the card-outer-edge hinged wing fold projection.
+/// `(card_left, card_top, card_w, card_h)` under the card-outer-edge hinged wing fold projection,
+/// including worst-case interactive hover micro-tilt/scale (`±1.8°`, `1.008×`) and `PrismaticRim`
+/// outer halo safety margin so outer wing edges never clip under 3D perspective.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_wing_fold_padding(
     card_left: f32,
@@ -650,8 +652,32 @@ pub fn compute_wing_fold_padding(
         over_x = over_x.max(-sx).max(sx - card_w);
         over_y = over_y.max(-sy).max(sy - card_h);
     }
-    let pad_x = (over_x.ceil() as i32 + 4).clamp(0, 160);
-    let pad_y = (over_y.ceil() as i32 + 4).clamp(0, 160);
+    // Account for worst-case hover micro-scale (1.008x) and micro-tilt (±1.8 deg) across both
+    // signs symmetrically so left/right mirrored cards keep identical integer padding.
+    for &hy in &[-1.8f32, 1.8f32] {
+        for &hp in &[-1.8f32, 1.8f32] {
+            let arr = build_dcomp_wing_fold_matrix_for_card_interactive(
+                card_left, card_top, card_left, card_top, card_w, card_h,
+                work_left, work_top, work_w, work_h, yaw_deg, hy, hp, 1.008,
+            );
+            let mi = Matrix4x4 {
+                M11: arr[0],  M12: arr[1],  M13: arr[2],  M14: arr[3],
+                M21: arr[4],  M22: arr[5],  M23: arr[6],  M24: arr[7],
+                M31: arr[8],  M32: arr[9],  M33: arr[10], M34: arr[11],
+                M41: arr[12], M42: arr[13], M43: arr[14], M44: arr[15],
+            };
+            for &(cx, cy) in &corners {
+                let (sx, sy) = project_point_2d(&mi, cx, cy);
+                over_x = over_x.max(-sx).max(sx - card_w);
+                over_y = over_y.max(-sy).max(sy - card_h);
+            }
+        }
+    }
+    // Reserve sufficient rim halo clearance (`PrismaticRim` 3.4*dpi + 1.55*dpi + 2x SSAA filter)
+    // while keeping outer-wing padding well within `outer_margin_x` (18*dpi).
+    let rim_safety = ((card_w.min(card_h) / 36.0).round() as i32).clamp(8, 12);
+    let pad_x = ((over_x - 1e-4).max(0.0).ceil() as i32 + rim_safety).clamp(0, 160);
+    let pad_y = ((over_y - 1e-4).max(0.0).ceil() as i32 + rim_safety).clamp(0, 160);
     (pad_x, pad_y)
 }
 
@@ -1419,11 +1445,18 @@ mod tests {
                 for &(lx, ly) in &[(0.0, 0.0), (card_w, 0.0), (card_w, card_h), (0.0, card_h)] {
                     let (qx, qy) = project_point_2d(&mat, lx + px as f32, ly + py as f32);
                     assert!(
-                        qx >= 0.0
-                            && qx <= card_w + 2.0 * px as f32
-                            && qy >= 0.0
-                            && qy <= card_h + 2.0 * py as f32,
-                        "micro-tilt (hy={hy}, hp={hp}) clipped corner ({lx},{ly}) -> ({qx},{qy}) with pad=({px},{py})"
+                        qx >= 6.0
+                            && qx <= card_w + 2.0 * px as f32 - 6.0
+                            && qy >= 6.0
+                            && qy <= card_h + 2.0 * py as f32 - 6.0,
+                        "micro-tilt (hy={hy}, hp={hp}) left insufficient rim clearance at ({lx},{ly}) -> ({qx},{qy}) with pad=({px},{py})"
+                    );
+                    // Projected outer-wing card + 6px rim halo must stay inside work_left on screen
+                    let screen_x = sx0 + qx;
+                    assert!(
+                        screen_x - 6.0 >= wl,
+                        "outer-wing projected rim left {} extended past work_left {wl} (hy={hy}, hp={hp}, pad_x={px})",
+                        screen_x - 6.0
                     );
                 }
             }

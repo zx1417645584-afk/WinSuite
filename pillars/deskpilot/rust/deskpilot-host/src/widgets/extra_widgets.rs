@@ -525,21 +525,32 @@ fn render_weather<'a>(
         return;
     }
 
-    let glyph_sz = if expanded {
-        (lw * 0.14).clamp(40.0, 56.0) * dpi
-    } else {
-        36.0 * dpi
-    };
-    let temp_sz = if expanded {
-        (lw * 0.14).clamp(40.0, 56.0) * dpi
-    } else {
-        36.0 * dpi
-    };
-    let icon_w = if expanded { 74.0 * dpi } else { 58.0 * dpi };
-    let body_top = 36.0 * dpi;
+    let body_top = 34.0 * dpi;
     let footer_h = if expanded { 32.0 * dpi } else { 26.0 * dpi };
-    let footer_top = h - footer_h - 12.0 * dpi;
-    let desc_top = (body_top + (if expanded { 56.0 } else { 44.0 }) * dpi).min(footer_top - 24.0 * dpi);
+    let footer_top = h - footer_h - 10.0 * dpi;
+    let body_h_logical = ((footer_top - body_top) / safe_dpi).max(28.0);
+    let desc_h_logical = if expanded { 20.0 } else { 17.0 };
+    let temp_avail_h_logical = (body_h_logical - desc_h_logical - 2.0).max(16.0);
+    let base_glyph = if expanded {
+        (lw * 0.14).clamp(40.0, 56.0)
+    } else {
+        36.0
+    };
+    let base_temp = if expanded {
+        (lw * 0.14).clamp(40.0, 56.0)
+    } else {
+        36.0
+    };
+    let glyph_sz = base_glyph.min((body_h_logical - 4.0) * 0.72).max(18.0) * dpi;
+    let temp_sz = base_temp.min(temp_avail_h_logical * 0.78).max(16.0) * dpi;
+    let icon_w = if expanded {
+        (glyph_sz * 1.6).clamp(48.0 * dpi, 74.0 * dpi)
+    } else {
+        (glyph_sz * 1.6).clamp(42.0 * dpi, 58.0 * dpi)
+    };
+    let desc_top = (body_top + temp_avail_h_logical * dpi)
+        .min(footer_top - desc_h_logical * dpi - 2.0 * dpi);
+    let desc_sz = (if expanded { 14.0f32 } else { 12.5f32 }).min(desc_h_logical * 0.74) * dpi;
 
     push_text(
         out,
@@ -557,9 +568,9 @@ fn render_weather<'a>(
         out,
         wd.temp_c.clone(),
         pad + icon_w + 4.0 * dpi,
-        body_top - 2.0 * dpi,
+        body_top,
         w - pad,
-        desc_top + 2.0 * dpi,
+        desc_top.max(body_top + 16.0 * dpi),
         temp_sz,
         true,
         COL_TEXT_PRIMARY,
@@ -571,8 +582,8 @@ fn render_weather<'a>(
         pad + icon_w + 6.0 * dpi,
         desc_top,
         w - pad,
-        (desc_top + 22.0 * dpi).min(footer_top - 4.0 * dpi),
-        if expanded { 14.0 * dpi } else { 12.5 * dpi },
+        (desc_top + desc_h_logical * dpi).min(footer_top - 2.0 * dpi),
+        desc_sz,
         true,
         COL_TEXT_SUB,
         OverlayTextAlign::Leading,

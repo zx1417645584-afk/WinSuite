@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -422,40 +422,113 @@ pub struct MagneticDockResult {
     pub docked_edges: DockedEdges,
 }
 
-static OBSTACLES: Mutex<Vec<DesktopObstacle>> = Mutex::new(Vec::new());
+#[derive(Debug, Clone)]
+struct ScopedObstacle {
+    obs: DesktopObstacle,
+    /// `None` means global (present on all desktop pages: `SystemReserved`, pinned widgets).
+    /// `Some(p)` scopes this obstacle strictly to page `p`.
+    page: Option<u8>,
+}
+
+static OBSTACLES: Mutex<Vec<ScopedObstacle>> = Mutex::new(Vec::new());
+static ACTIVE_OBSTACLE_PAGE: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub fn set_active_obstacle_page(page: u8) {
+    ACTIVE_OBSTACLE_PAGE.store(page, Ordering::Release);
+}
+
+#[inline]
+pub fn active_obstacle_page() -> u8 {
+    ACTIVE_OBSTACLE_PAGE.load(Ordering::Acquire)
+}
+
+pub fn upsert_obstacle_for_page(id: &str, kind: SurfaceKind, rect: RectF, page: Option<u8>) {
+    if id.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 { return; }
+    let eff_page = if kind == SurfaceKind::SystemReserved { None } else { page };
+    if let Ok(mut list) = OBSTACLES.lock() {
+        if let Some(e) = list.iter_mut().find(|o| o.obs.id == id) {
+            e.obs.kind = kind;
+            e.obs.rect = rect;
+            e.page = eff_page;
+        } else {
+            list.push(ScopedObstacle {
+                obs: DesktopObstacle { id: id.to_string(), kind, rect },
+                page: eff_page,
+            });
+        }
+    }
+}
 
 pub fn upsert_obstacle(id: &str, kind: SurfaceKind, rect: RectF) {
     if id.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 { return; }
     if let Ok(mut list) = OBSTACLES.lock() {
-        if let Some(e) = list.iter_mut().find(|o| o.id == id) {
-            e.kind = kind;
-            e.rect = rect;
+        if let Some(e) = list.iter_mut().find(|o| o.obs.id == id) {
+            e.obs.kind = kind;
+            e.obs.rect = rect;
+            if kind == SurfaceKind::SystemReserved {
+                e.page = None;
+            }
         } else {
-            list.push(DesktopObstacle { id: id.to_string(), kind, rect });
+            let page = if kind == SurfaceKind::SystemReserved {
+                None
+            } else {
+                Some(active_obstacle_page())
+            };
+            list.push(ScopedObstacle {
+                obs: DesktopObstacle { id: id.to_string(), kind, rect },
+                page,
+            });
         }
     }
 }
 
 pub fn remove_obstacle(id: &str) {
-    if let Ok(mut list) = OBSTACLES.lock() { list.retain(|o| o.id != id); }
+    if let Ok(mut list) = OBSTACLES.lock() { list.retain(|o| o.obs.id != id); }
 }
 
-pub fn replace_kind_obstacles(kind: SurfaceKind, items: Vec<DesktopObstacle>) {
+pub fn replace_kind_obstacles_with_pages(
+    kind: SurfaceKind,
+    items: Vec<(DesktopObstacle, Option<u8>)>,
+) {
     if let Ok(mut list) = OBSTACLES.lock() {
-        list.retain(|o| o.kind != kind);
-        for mut item in items {
+        list.retain(|o| o.obs.kind != kind);
+        for (mut item, page) in items {
             if !item.id.is_empty() && item.rect.w > 0.0 && item.rect.h > 0.0 {
                 item.kind = kind;
-                list.push(item);
+                let eff_page = if kind == SurfaceKind::SystemReserved { None } else { page };
+                list.push(ScopedObstacle { obs: item, page: eff_page });
             }
         }
     }
 }
 
-pub fn snapshot_obstacles(exclude_id: Option<&str>) -> Vec<DesktopObstacle> {
+pub fn replace_kind_obstacles(kind: SurfaceKind, items: Vec<DesktopObstacle>) {
+    let default_page = if kind == SurfaceKind::SystemReserved {
+        None
+    } else {
+        Some(active_obstacle_page())
+    };
+    replace_kind_obstacles_with_pages(
+        kind,
+        items.into_iter().map(|item| (item, default_page)).collect(),
+    );
+}
+
+pub fn snapshot_obstacles_for_page(exclude_id: Option<&str>, page: u8) -> Vec<DesktopObstacle> {
     OBSTACLES.lock().map_or_else(|_| Vec::new(), |list| {
-        list.iter().filter(|o| exclude_id.is_none_or(|ex| o.id != ex)).cloned().collect()
+        list.iter()
+            .filter(|o| {
+                (o.page.is_none() || o.page == Some(page))
+                    && exclude_id.is_none_or(|ex| o.obs.id != ex)
+            })
+            .map(|o| o.obs.clone())
+            .collect()
     })
+}
+
+pub fn snapshot_obstacles(exclude_id: Option<&str>) -> Vec<DesktopObstacle> {
+    snapshot_obstacles_for_page(exclude_id, active_obstacle_page())
 }
 
 #[inline]
@@ -591,6 +664,10 @@ fn snap_and_dock_rect_with_gap(
 
 /// Tight 4-direction minimum-displacement zero-overlap solver covering ALL `obstacles`
 /// (both `SystemReserved` and sibling components) inside `safe` with exact spacing `gap`.
+///
+/// When an obstacle hugs a workspace edge (`safe.x/y/right/bottom`) so pushing to its outer side
+/// fails `fits_in_safe`, dragging past the obstacle's midpoint smoothly slides into available
+/// orthogonal / edge-aligned free pockets instead of bouncing back against a dead wall.
 pub fn resolve_non_overlapping_rect_tight(
     rect: RectF,
     obstacles: &[DesktopObstacle],
@@ -630,50 +707,181 @@ pub fn resolve_non_overlapping_rect_tight(
         area
     };
 
+    // Detect when the user has dragged past the midpoint of an edge-hugging obstacle toward the
+    // blocked workspace edge so orthogonal / edge-aligned pockets beat bouncing back against a wall.
+    let base_cx = base.x + base.w * 0.5;
+    let base_cy = base.y + base.h * 0.5;
+    let mut blocked_left_push: Option<(f32, f32)> = None;
+    let mut blocked_right_push: Option<(f32, f32)> = None;
+    let mut blocked_top_push: Option<(f32, f32)> = None;
+    let mut blocked_bottom_push: Option<(f32, f32)> = None;
+    for obs in obstacles {
+        if !base.intersects_with_gap(obs.rect, hit_gap) {
+            continue;
+        }
+        let o = obs.rect;
+        let o_cx = o.x + o.w * 0.5;
+        let o_cy = o.y + o.h * 0.5;
+        if o.x - push_gap - base.w < safe.x - 0.5 && base_cx <= o_cx + 0.5 {
+            let span = (o.w + base.w).max(160.0);
+            blocked_left_push = Some(match blocked_left_push {
+                Some((r, s)) => (r.max(o.right()), s.max(span)),
+                None => (o.right(), span),
+            });
+        }
+        if o.right() + push_gap + base.w > safe.right() + 0.5 && base_cx >= o_cx - 0.5 {
+            let span = (o.w + base.w).max(160.0);
+            blocked_right_push = Some(match blocked_right_push {
+                Some((l, s)) => (l.min(o.x), s.max(span)),
+                None => (o.x, span),
+            });
+        }
+        if o.y - push_gap - base.h < safe.y - 0.5 && base_cy <= o_cy + 0.5 {
+            let span = (o.h + base.h).max(160.0);
+            blocked_top_push = Some(match blocked_top_push {
+                Some((b, s)) => (b.max(o.bottom()), s.max(span)),
+                None => (o.bottom(), span),
+            });
+        }
+        if o.bottom() + push_gap + base.h > safe.bottom() + 0.5 && base_cy >= o_cy - 0.5 {
+            let span = (o.h + base.h).max(160.0);
+            blocked_bottom_push = Some(match blocked_bottom_push {
+                Some((t, s)) => (t.min(o.y), s.max(span)),
+                None => (o.y, span),
+            });
+        }
+    }
+
+    let cand_score = |c: RectF| -> f32 {
+        let mut score = dist_sq_orig(c);
+        if let Some((obs_right, span)) = blocked_left_push {
+            if c.x >= obs_right - 0.5 {
+                score += span * span;
+            }
+        }
+        if let Some((obs_left, span)) = blocked_right_push {
+            if c.right() <= obs_left + 0.5 {
+                score += span * span;
+            }
+        }
+        if let Some((obs_bottom, span)) = blocked_top_push {
+            if c.y >= obs_bottom - 0.5 {
+                score += span * span;
+            }
+        }
+        if let Some((obs_top, span)) = blocked_bottom_push {
+            if c.bottom() <= obs_top + 0.5 {
+                score += span * span;
+            }
+        }
+        score
+    };
+
     let mut cur = base;
     let mut best_fallback = (total_overlap_area(base), 0.0f32, base);
 
-    for _iter in 0..6 {
+    for iter in 0..6 {
         let mut best_free: Option<(f32, RectF)> = None;
         let mut best_step: Option<(f32, f32, RectF)> = None;
+
+        let mut eval_candidate = |raw: RectF| {
+            if !fits_in_safe(raw) {
+                return;
+            }
+            let c = clamp_rect(raw, safe);
+            let score = cand_score(c);
+            if !collides_any(c) {
+                if best_free.is_none_or(|(bd, _)| score < bd) {
+                    best_free = Some((score, c));
+                }
+                return;
+            }
+            let ov = total_overlap_area(c);
+            if ov < best_fallback.0 - 0.5
+                || ((ov - best_fallback.0).abs() <= 0.5 && score < best_fallback.1)
+            {
+                best_fallback = (ov, score, c);
+            }
+            if (c.x - cur.x).abs() > 0.5 || (c.y - cur.y).abs() > 0.5 {
+                let better = match best_step {
+                    None => true,
+                    Some((bo, bd, _)) => ov < bo - 0.5 || ((ov - bo).abs() <= 0.5 && score < bd),
+                };
+                if better {
+                    best_step = Some((ov, score, c));
+                }
+            }
+        };
 
         for obs in obstacles {
             if !cur.intersects_with_gap(obs.rect, hit_gap) {
                 continue;
             }
             let o = obs.rect;
-            let candidates = [
-                RectF::new(o.x - push_gap - cur.w, cur.y, cur.w, cur.h),
-                RectF::new(o.right() + push_gap, cur.y, cur.w, cur.h),
-                RectF::new(cur.x, o.y - push_gap - cur.h, cur.w, cur.h),
-                RectF::new(cur.x, o.bottom() + push_gap, cur.w, cur.h),
-            ];
-            for raw in candidates {
-                if !fits_in_safe(raw) {
-                    continue;
+            let cand_l = RectF::new(o.x - push_gap - cur.w, cur.y, cur.w, cur.h);
+            let cand_r = RectF::new(o.right() + push_gap, cur.y, cur.w, cur.h);
+            let cand_u = RectF::new(cur.x, o.y - push_gap - cur.h, cur.w, cur.h);
+            let cand_d = RectF::new(cur.x, o.bottom() + push_gap, cur.w, cur.h);
+            for raw in [cand_l, cand_r, cand_u, cand_d] {
+                eval_candidate(raw);
+            }
+            // When pushing past an edge-hugging obstacle fails `fits_in_safe`, offer flush-to-edge
+            // orthogonal pockets above/below (or left/right) of the obstacle.
+            let right_edge_x = (safe.right() - cur.w).max(safe.x);
+            let bottom_edge_y = (safe.bottom() - cur.h).max(safe.y);
+            if !fits_in_safe(cand_l) {
+                eval_candidate(RectF::new(safe.x, o.y - push_gap - cur.h, cur.w, cur.h));
+                eval_candidate(RectF::new(safe.x, o.bottom() + push_gap, cur.w, cur.h));
+            }
+            if !fits_in_safe(cand_r) {
+                eval_candidate(RectF::new(right_edge_x, o.y - push_gap - cur.h, cur.w, cur.h));
+                eval_candidate(RectF::new(right_edge_x, o.bottom() + push_gap, cur.w, cur.h));
+            }
+            if !fits_in_safe(cand_u) {
+                eval_candidate(RectF::new(o.x - push_gap - cur.w, safe.y, cur.w, cur.h));
+                eval_candidate(RectF::new(o.right() + push_gap, safe.y, cur.w, cur.h));
+            }
+            if !fits_in_safe(cand_d) {
+                eval_candidate(RectF::new(o.x - push_gap - cur.w, bottom_edge_y, cur.w, cur.h));
+                eval_candidate(RectF::new(o.right() + push_gap, bottom_edge_y, cur.w, cur.h));
+            }
+        }
+
+        // On pass 0, when dragging past an edge-hugging obstacle stack, probe every obstacle-bounded
+        // free pocket flush along the target workspace edge so stacked wing cards never form a wall.
+        if iter == 0 {
+            let right_edge_x = (safe.right() - cur.w).max(safe.x);
+            let bottom_edge_y = (safe.bottom() - cur.h).max(safe.y);
+            if blocked_left_push.is_some() {
+                eval_candidate(RectF::new(safe.x, safe.y, cur.w, cur.h));
+                eval_candidate(RectF::new(safe.x, bottom_edge_y, cur.w, cur.h));
+                for obs in obstacles {
+                    eval_candidate(RectF::new(safe.x, obs.rect.y - push_gap - cur.h, cur.w, cur.h));
+                    eval_candidate(RectF::new(safe.x, obs.rect.bottom() + push_gap, cur.w, cur.h));
                 }
-                let c = clamp_rect(raw, safe);
-                let d_sq = dist_sq_orig(c);
-                if !collides_any(c) {
-                    if best_free.is_none_or(|(bd, _)| d_sq < bd) {
-                        best_free = Some((d_sq, c));
-                    }
-                    continue;
+            }
+            if blocked_right_push.is_some() {
+                eval_candidate(RectF::new(right_edge_x, safe.y, cur.w, cur.h));
+                eval_candidate(RectF::new(right_edge_x, bottom_edge_y, cur.w, cur.h));
+                for obs in obstacles {
+                    eval_candidate(RectF::new(right_edge_x, obs.rect.y - push_gap - cur.h, cur.w, cur.h));
+                    eval_candidate(RectF::new(right_edge_x, obs.rect.bottom() + push_gap, cur.w, cur.h));
                 }
-                let ov = total_overlap_area(c);
-                if ov < best_fallback.0 - 0.5
-                    || ((ov - best_fallback.0).abs() <= 0.5 && d_sq < best_fallback.1)
-                {
-                    best_fallback = (ov, d_sq, c);
+            }
+            if blocked_top_push.is_some() {
+                eval_candidate(RectF::new(safe.x, safe.y, cur.w, cur.h));
+                eval_candidate(RectF::new(right_edge_x, safe.y, cur.w, cur.h));
+                for obs in obstacles {
+                    eval_candidate(RectF::new(obs.rect.x - push_gap - cur.w, safe.y, cur.w, cur.h));
+                    eval_candidate(RectF::new(obs.rect.right() + push_gap, safe.y, cur.w, cur.h));
                 }
-                if (c.x - cur.x).abs() > 0.5 || (c.y - cur.y).abs() > 0.5 {
-                    let better = match best_step {
-                        None => true,
-                        Some((bo, bd, _)) => ov < bo - 0.5 || ((ov - bo).abs() <= 0.5 && d_sq < bd),
-                    };
-                    if better {
-                        best_step = Some((ov, d_sq, c));
-                    }
+            }
+            if blocked_bottom_push.is_some() {
+                eval_candidate(RectF::new(safe.x, bottom_edge_y, cur.w, cur.h));
+                eval_candidate(RectF::new(right_edge_x, bottom_edge_y, cur.w, cur.h));
+                for obs in obstacles {
+                    eval_candidate(RectF::new(obs.rect.x - push_gap - cur.w, bottom_edge_y, cur.w, cur.h));
+                    eval_candidate(RectF::new(obs.rect.right() + push_gap, bottom_edge_y, cur.w, cur.h));
                 }
             }
         }
@@ -801,8 +1009,10 @@ fn avoid_system_reserved_obstacles(
 /// - Regular drag (`!free_mode`): magnetically docks to neighbor seams (`grid.gap_x/gap_y`)
 ///   and outer workspace edges within a gentle `14*dpi` threshold (never forcing 78px coarse grid
 ///   stepping), then enforces zero overlap against ALL obstacles (siblings + `SystemReserved`).
-/// - Alt free-mode (`free_mode`): skips magnetic snapping, clamps to `safe`, and still avoids
-///   hard overlaps against `SystemReserved` and sibling components (`4*dpi` minimal clearance).
+/// - Alt free-mode (`free_mode`): skips magnetic snapping, clamps to `safe`, and avoids ONLY
+///   `SystemReserved` obstacles (`4*dpi` clearance) during mid-drag so cards can glide freely
+///   across siblings; final drop (`WM_LBUTTONUP`) still resolves zero overlap via
+///   [`resolve_non_overlapping_rect_tight`].
 pub fn snap_drag_rect_unified(
     candidate: RectF,
     obstacles: &[DesktopObstacle],
@@ -814,7 +1024,7 @@ pub fn snap_drag_rect_unified(
     let dpi = 0.5 * (grid.dpi_x + grid.dpi_y);
     if free_mode {
         let min_gap = 4.0 * dpi;
-        let resolved = resolve_non_overlapping_rect_tight(clamped, obstacles, safe, min_gap);
+        let resolved = avoid_system_reserved_obstacles(clamped, obstacles, safe, min_gap);
         return MagneticDockResult {
             x: resolved.x,
             y: resolved.y,
@@ -1811,12 +2021,83 @@ mod tests {
             sibling.rect
         );
 
-        // Even in Alt free_mode, overlapping sibling is still pushed clear by >= 4px
-        let free_res = snap_drag_rect_unified(overlap_cand, &[sibling.clone()], &grid, true);
-        let free_placed = RectF::new(free_res.x, free_res.y, 200.0, 160.0);
+        // In Alt free_mode, mid-drag glides freely over sibling cards without hard pushback
+        // while still avoiding SystemReserved surfaces (top bar / Dynamic Island / Dock).
+        let sys_bar = obs("system:top_bar", SurfaceKind::SystemReserved, 760.0, 10.0, 400.0, 44.0);
+        let free_res = snap_drag_rect_unified(overlap_cand, &[sibling.clone(), sys_bar.clone()], &grid, true);
         assert!(
-            !free_placed.intersects_with_gap(sibling.rect, 3.5),
-            "Alt free_mode must still prevent hard overlap: placed={free_placed:?}"
+            (free_res.x - overlap_cand.x).abs() < 0.01 && (free_res.y - overlap_cand.y).abs() < 0.01,
+            "Alt free_mode mid-drag should glide freely over sibling: got ({}, {})",
+            free_res.x,
+            free_res.y
         );
+        let over_sys = RectF::new(820.0, 18.0, 200.0, 140.0);
+        let free_sys = snap_drag_rect_unified(over_sys, &[sibling.clone(), sys_bar.clone()], &grid, true);
+        let free_sys_rect = RectF::new(free_sys.x, free_sys.y, 200.0, 140.0);
+        assert!(
+            !free_sys_rect.intersects_with_gap(sys_bar.rect, 3.5),
+            "Alt free_mode must still avoid SystemReserved: placed={free_sys_rect:?}"
+        );
+
+        // Final drop settle (`WM_LBUTTONUP`) always resolves strictly zero overlap against siblings
+        let settled = resolve_non_overlapping_rect_tight(
+            RectF::new(free_res.x, free_res.y, overlap_cand.w, overlap_cand.h),
+            &[sibling.clone(), sys_bar],
+            grid.safe_work_area(),
+            4.0,
+        );
+        assert!(
+            !settled.intersects_with_gap(sibling.rect, 3.5),
+            "drop settle must guarantee zero overlap after Alt free-drag: settled={settled:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_non_overlapping_rect_tight_slides_past_edge_hugging_obstacles_without_dead_wall() {
+        let grid = DesktopSurfaceGrid::from_work_area(WORK, 1.0, 1.0, 10.0, 0.0);
+        let safe = grid.safe_work_area();
+
+        // 1. Tall obstacle flush to left edge: dragging past midpoint toward safe.x slides cleanly
+        // into the free left-edge pocket below instead of bouncing back right against a dead wall.
+        let left_stack = vec![
+            obs("left_1", SurfaceKind::SpatialZone, safe.x, safe.y, 240.0, 200.0),
+            obs("left_2", SurfaceKind::SpatialZone, safe.x, safe.y + 210.0, 240.0, 200.0),
+        ];
+        let drag_left_edge = RectF::new(safe.x, safe.y + 80.0, 240.0, 160.0);
+        let res_left = resolve_non_overlapping_rect_tight(drag_left_edge, &left_stack, safe, 10.0);
+        assert!(
+            (res_left.x - safe.x).abs() < 0.5,
+            "expected smooth slide to left edge pocket (safe.x={}), got {res_left:?}",
+            safe.x
+        );
+        for o in &left_stack {
+            assert!(
+                !res_left.intersects_with_gap(o.rect, 9.5),
+                "left-edge slide overlapped {}: {res_left:?}",
+                o.id
+            );
+        }
+
+        // 2. Symmetric right-edge obstacle stack: dragging past midpoint toward safe.right slides
+        // cleanly into the right-edge free pocket instead of bouncing back left.
+        let right_x = safe.right() - 240.0;
+        let right_stack = vec![
+            obs("right_1", SurfaceKind::SpatialZone, right_x, safe.y, 240.0, 200.0),
+            obs("right_2", SurfaceKind::SpatialZone, right_x, safe.y + 210.0, 240.0, 200.0),
+        ];
+        let drag_right_edge = RectF::new(right_x, safe.y + 80.0, 240.0, 160.0);
+        let res_right = resolve_non_overlapping_rect_tight(drag_right_edge, &right_stack, safe, 10.0);
+        assert!(
+            (res_right.right() - safe.right()).abs() < 0.5,
+            "expected smooth slide to right edge pocket (safe.right={}), got {res_right:?}",
+            safe.right()
+        );
+        for o in &right_stack {
+            assert!(
+                !res_right.intersects_with_gap(o.rect, 9.5),
+                "right-edge slide overlapped {}: {res_right:?}",
+                o.id
+            );
+        }
     }
 }

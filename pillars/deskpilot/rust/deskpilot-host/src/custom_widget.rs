@@ -111,6 +111,7 @@ struct CustomWidgetInner {
     resize_start_w: f32,
     resize_start_h: f32,
     resize_hovered: bool,
+    last_drag_move_at: Option<Instant>,
     canvas_drag_notified: bool,
     visible: bool,
     fold_cfg: SpatialFoldConfig,
@@ -156,22 +157,67 @@ fn effective_cw_logical_size(pkg: &CustomWidgetPackage) -> (f64, f64) {
 fn snap_cw_resize_size(raw_w: f32, raw_h: f32, dpi_x: f32, dpi_y: f32) -> (f32, f32) {
     let dx = if dpi_x > 0.1 { dpi_x } else { 1.0 };
     let dy = if dpi_y > 0.1 { dpi_y } else { 1.0 };
-    let min_w = 120.0 * dx;
-    let max_w = 720.0 * dx;
-    let min_h = 72.0 * dy;
-    let max_h = 600.0 * dy;
-    let (sw, sh) = crate::desktop_layout::snap_size_to_grid_span(
-        raw_w,
-        raw_h,
-        2,
-        1,
-        10,
-        8,
-        crate::desktop_layout::current_magnetic_gap_px() as f32,
-        dx,
-        dy,
+    let safe_w = if raw_w.is_finite() { raw_w } else { 120.0 * dx };
+    let safe_h = if raw_h.is_finite() { raw_h } else { 72.0 * dy };
+    let lw = (safe_w / dx).round().clamp(120.0, 720.0);
+    let lh = (safe_h / dy).round().clamp(72.0, 600.0);
+    (lw * dx, lh * dy)
+}
+
+fn compute_cw_resize_target(w: &CustomWidgetInner, cur: POINT) -> (i32, i32) {
+    let dx_px = (cur.x - w.resize_start_cursor.0) as f32;
+    let dy_px = (cur.y - w.resize_start_cursor.1) as f32;
+    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
+        w.metrics.dpi_scale_x
+    } else {
+        1.0
+    };
+    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
+        w.metrics.dpi_scale_y
+    } else {
+        1.0
+    };
+    let (snapped_w, snapped_h) = snap_cw_resize_size(
+        w.resize_start_w + dx_px,
+        w.resize_start_h + dy_px,
+        dpi_x,
+        dpi_y,
     );
-    (sw.clamp(min_w, max_w), sh.clamp(min_h, max_h))
+    let safe = cw_surface_grid(&w.metrics).safe_work_area();
+    let safe_r = (safe.x + safe.w).round() as i32;
+    let safe_b = (safe.y + safe.h).round() as i32;
+    let min_px_w = (120.0 * dpi_x).round() as i32;
+    let min_px_h = (72.0 * dpi_y).round() as i32;
+    let max_avail_w = (safe_r - w.logical_x).max(min_px_w);
+    let max_avail_h = (safe_b - w.logical_y).max(min_px_h);
+    let new_w = (snapped_w.round() as i32).clamp(min_px_w, max_avail_w);
+    let new_h = (snapped_h.round() as i32).clamp(min_px_h, max_avail_h);
+    (new_w, new_h)
+}
+
+fn compute_cw_drag_dock(
+    w: &CustomWidgetInner,
+    pt: POINT,
+) -> (DesktopSurfaceGrid, crate::desktop_layout::MagneticDockResult) {
+    let dx = pt.x - w.drag_start_cursor.x;
+    let dy = pt.y - w.drag_start_cursor.y;
+    let grid = cw_surface_grid(&w.metrics);
+    let obs_id = w.obstacle_id();
+    let obstacles = crate::desktop_layout::snapshot_obstacles(Some(&obs_id));
+    let candidate = RectF::new(
+        (w.drag_start_logical.0 + dx) as f32,
+        (w.drag_start_logical.1 + dy) as f32,
+        w.logical_w as f32,
+        w.logical_h as f32,
+    );
+    let free_mode = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+    let dock = crate::desktop_layout::snap_drag_rect_unified(
+        candidate,
+        &obstacles,
+        &grid,
+        free_mode,
+    );
+    (grid, dock)
 }
 
 fn cw_surface_grid(metrics: &DesktopGridMetrics) -> DesktopSurfaceGrid {
@@ -345,11 +391,53 @@ impl CustomWidgetInner {
         if !pose_changed && !rim_changed {
             return;
         }
+        let mut pad_changed = false;
+        if pose_changed {
+            let (new_pad_x, new_pad_y) = if self.dragging {
+                crate::widgets::base::compute_max_widget_fold_padding(
+                    self.logical_w,
+                    self.logical_h,
+                    &self.metrics,
+                    &self.fold_cfg,
+                )
+            } else {
+                compute_cw_fold_padding(
+                    self.logical_x,
+                    self.logical_y,
+                    self.logical_w,
+                    self.logical_h,
+                    &self.metrics,
+                    &self.fold_cfg,
+                )
+            };
+            if new_pad_x != self.fold_pad_x || new_pad_y != self.fold_pad_y {
+                self.fold_pad_x = new_pad_x;
+                self.fold_pad_y = new_pad_y;
+                pad_changed = true;
+                if !self.hwnd.is_null() {
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            null_mut(),
+                            self.logical_x - new_pad_x,
+                            self.logical_y - new_pad_y,
+                            self.logical_w + new_pad_x * 2,
+                            self.logical_h + new_pad_y * 2,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
         if !self.visible || self.hwnd.is_null() || self.dcomp_host.is_null() {
             return;
         }
         if rim_changed {
             self.last_rim.intensity = -1.0;
+            self.present_glass();
+            return;
+        }
+        if pad_changed {
             self.present_glass();
             return;
         }
@@ -1056,6 +1144,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                 w.drag_moved = false;
                 w.resizing = false;
                 w.resize_hovered = false;
+                w.last_drag_move_at = None;
                 w.set_canvas_drag_active(false);
                 w.mouse_tracked = false;
                 if was_active {
@@ -1071,6 +1160,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                 w.drag_moved = false;
                 w.resizing = false;
                 w.resize_hovered = false;
+                w.last_drag_move_at = None;
                 w.widget_hovered = false;
                 w.set_canvas_drag_active(false);
                 w.disarm_fold_anim_timer();
@@ -1132,6 +1222,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                     }
                     w.resizing = true;
                     w.resize_hovered = true;
+                    w.last_drag_move_at = None;
                     w.resize_start_cursor = (pt.x, pt.y);
                     w.resize_start_w = w.logical_w as f32;
                     w.resize_start_h = w.logical_h as f32;
@@ -1154,6 +1245,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                 }
                 w.dragging = true;
                 w.drag_moved = false;
+                w.last_drag_move_at = None;
                 w.drag_start_cursor = pt;
                 w.drag_start_logical = (w.logical_x, w.logical_y);
                 w.disarm_fold_anim_timer();
@@ -1192,34 +1284,16 @@ unsafe extern "system" fn custom_widget_wnd_proc(
             let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             with_cw(hwnd, |w| {
                 if w.resizing {
+                    let now = Instant::now();
+                    if w.last_drag_move_at.is_some_and(|t| {
+                        now.duration_since(t) < std::time::Duration::from_millis(16)
+                    }) {
+                        return;
+                    }
+                    w.last_drag_move_at = Some(now);
                     let mut cur = POINT { x: 0, y: 0 };
                     unsafe { GetCursorPos(&mut cur) };
-                    let dx_px = (cur.x - w.resize_start_cursor.0) as f32;
-                    let dy_px = (cur.y - w.resize_start_cursor.1) as f32;
-                    let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
-                        w.metrics.dpi_scale_x
-                    } else {
-                        1.0
-                    };
-                    let dpi_y = if w.metrics.dpi_scale_y > 0.1 {
-                        w.metrics.dpi_scale_y
-                    } else {
-                        1.0
-                    };
-                    let (snapped_w, snapped_h) = snap_cw_resize_size(
-                        w.resize_start_w + dx_px,
-                        w.resize_start_h + dy_px,
-                        dpi_x,
-                        dpi_y,
-                    );
-                    let work_r = w.metrics.work_left + w.metrics.work_w;
-                    let work_b = w.metrics.work_top + w.metrics.work_h;
-                    let max_avail_w =
-                        (work_r - w.logical_x).max((120.0 * dpi_x).round() as i32);
-                    let max_avail_h =
-                        (work_b - w.logical_y).max((72.0 * dpi_y).round() as i32);
-                    let new_w = (snapped_w.round() as i32).min(max_avail_w);
-                    let new_h = (snapped_h.round() as i32).min(max_avail_h);
+                    let (new_w, new_h) = compute_cw_resize_target(w, cur);
                     if new_w != w.logical_w || new_h != w.logical_h {
                         let (pad_x, pad_y) = compute_cw_fold_padding(
                             w.logical_x,
@@ -1233,7 +1307,6 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                         w.logical_h = new_h;
                         w.fold_pad_x = pad_x;
                         w.fold_pad_y = pad_y;
-                        w.last_sig = 0;
                         unsafe {
                             SetWindowPos(
                                 hwnd,
@@ -1275,6 +1348,13 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                     }
                     return;
                 }
+                let now = Instant::now();
+                if w.last_drag_move_at.is_some_and(|t| {
+                    now.duration_since(t) < std::time::Duration::from_millis(16)
+                }) {
+                    return;
+                }
+                w.last_drag_move_at = Some(now);
                 let mut pt = POINT { x: 0, y: 0 };
                 unsafe { GetCursorPos(&mut pt) };
                 let dx = pt.x - w.drag_start_cursor.x;
@@ -1282,23 +1362,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                 if dx.abs() > 2 || dy.abs() > 2 {
                     w.drag_moved = true;
                 }
-                let grid = cw_surface_grid(&w.metrics);
-                let obs_id = w.obstacle_id();
-                let obstacles = crate::desktop_layout::snapshot_obstacles(Some(&obs_id));
-                let candidate = RectF::new(
-                    (w.drag_start_logical.0 + dx) as f32,
-                    (w.drag_start_logical.1 + dy) as f32,
-                    w.logical_w as f32,
-                    w.logical_h as f32,
-                );
-                let free_mode =
-                    unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
-                let dock = crate::desktop_layout::snap_drag_rect_unified(
-                    candidate,
-                    &obstacles,
-                    &grid,
-                    free_mode,
-                );
+                let (_grid, dock) = compute_cw_drag_dock(w, pt);
                 w.logical_x = dock.x.round() as i32;
                 w.logical_y = dock.y.round() as i32;
                 let dpi = w.dpi();
@@ -1339,8 +1403,16 @@ unsafe extern "system" fn custom_widget_wnd_proc(
             with_cw(hwnd, |w| {
                 if w.resizing {
                     w.resizing = false;
+                    w.last_drag_move_at = None;
                     w.set_canvas_drag_active(false);
-                    unsafe { ReleaseCapture() };
+                    let mut cur = POINT { x: 0, y: 0 };
+                    unsafe {
+                        GetCursorPos(&mut cur);
+                        ReleaseCapture();
+                    }
+                    let (final_w, final_h) = compute_cw_resize_target(w, cur);
+                    w.logical_w = final_w;
+                    w.logical_h = final_h;
                     let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
                         w.metrics.dpi_scale_x
                     } else {
@@ -1403,11 +1475,20 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                     return;
                 }
                 if w.dragging {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    unsafe {
+                        GetCursorPos(&mut pt);
+                        ReleaseCapture();
+                    }
+                    let moved = w.drag_moved
+                        || (pt.x - w.drag_start_cursor.x).abs() > 2
+                        || (pt.y - w.drag_start_cursor.y).abs() > 2;
                     w.dragging = false;
+                    w.drag_moved = false;
+                    w.last_drag_move_at = None;
                     w.set_canvas_drag_active(false);
-                    unsafe { ReleaseCapture() };
                     crate::desktop_layout::hide_magnetic_seams();
-                    if w.drag_moved {
+                    if moved {
                         let dpi_x = if w.metrics.dpi_scale_x > 0.1 {
                             w.metrics.dpi_scale_x
                         } else {
@@ -1419,10 +1500,10 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                             1.0
                         };
                         let obs_id = w.obstacle_id();
-                        let grid = cw_surface_grid(&w.metrics);
+                        let (grid, dock) = compute_cw_drag_dock(w, pt);
                         let clamped = grid.clamp_rect_to_safe(RectF::new(
-                            w.logical_x as f32,
-                            w.logical_y as f32,
+                            dock.x.round(),
+                            dock.y.round(),
                             w.logical_w as f32,
                             w.logical_h as f32,
                         ));
@@ -1472,6 +1553,7 @@ unsafe extern "system" fn custom_widget_wnd_proc(
                             meta_y as f32,
                         );
                         let _ = save_custom_widget_meta(&w.pkg);
+                        w.last_sig = 0;
                         w.present_glass();
                         if w.host_hwnd != 0 {
                             unsafe {
@@ -2062,6 +2144,7 @@ impl CustomWidgetManager {
                     cur.drag_moved = false;
                     cur.resizing = false;
                     cur.resize_hovered = false;
+                    cur.last_drag_move_at = None;
                     cur.widget_hovered = false;
                     cur.set_canvas_drag_active(false);
                     cur.disarm_fold_anim_timer();
@@ -2232,6 +2315,7 @@ impl CustomWidgetManager {
                     resize_start_w: w as f32,
                     resize_start_h: h as f32,
                     resize_hovered: false,
+                    last_drag_move_at: None,
                     canvas_drag_notified: false,
                     visible,
                     fold_cfg,
@@ -2291,6 +2375,7 @@ impl CustomWidgetManager {
                             w.drag_moved = false;
                             w.resizing = false;
                             w.resize_hovered = false;
+                            w.last_drag_move_at = None;
                             w.widget_hovered = false;
                             w.set_canvas_drag_active(false);
                             w.disarm_fold_anim_timer();
@@ -2369,6 +2454,7 @@ impl CustomWidgetManager {
                         cw.drag_moved = false;
                         cw.resizing = false;
                         cw.resize_hovered = false;
+                        cw.last_drag_move_at = None;
                         cw.set_canvas_drag_active(false);
                         if had_capture {
                             unsafe {
@@ -2524,6 +2610,7 @@ mod tests {
             resize_start_w: 280.0,
             resize_start_h: 200.0,
             resize_hovered: false,
+            last_drag_move_at: None,
             canvas_drag_notified: false,
             visible: true,
             fold_cfg: SpatialFoldConfig::default(),
@@ -2583,19 +2670,24 @@ mod tests {
         pkg.meta.override_height = Some(264);
         assert_eq!(effective_cw_logical_size(&pkg), (420.0, 264.0));
 
-        // 1.0x DPI Bento grid span snapping + bounds [120..=720, 72..=600]
-        let gap = crate::desktop_layout::current_magnetic_gap_px() as f32;
-        let (c3_w, r2_h) = crate::desktop_layout::grid_span_logical_size(3, 2, gap);
-        let (c4_w, _) = crate::desktop_layout::grid_span_logical_size(4, 2, gap);
-        let (c2_w, _) = crate::desktop_layout::grid_span_logical_size(2, 1, gap);
-        assert_eq!(snap_cw_resize_size(245.0, 139.0, 1.0, 1.0), (c3_w, r2_h));
-        assert_eq!(snap_cw_resize_size(40.0, 20.0, 1.0, 1.0), (c2_w.clamp(120.0, 720.0), 72.0));
+        // 1.0x DPI 1px continuous scaling + bounds [120..=720, 72..=600]
+        assert_eq!(snap_cw_resize_size(245.0, 139.0, 1.0, 1.0), (245.0, 139.0));
+        assert_eq!(snap_cw_resize_size(245.4, 139.6, 1.0, 1.0), (245.0, 140.0));
+        assert_eq!(snap_cw_resize_size(40.0, 20.0, 1.0, 1.0), (120.0, 72.0));
         assert_eq!(snap_cw_resize_size(1200.0, 1200.0, 1.0, 1.0), (720.0, 600.0));
 
-        // 1.5x DPI Bento grid span snapping
+        // 1.5x DPI 1px logical continuous scaling & DPI-aware bounds
         assert_eq!(
-            snap_cw_resize_size(c4_w * 1.5 + 2.0, r2_h * 1.5 - 2.0, 1.5, 1.5),
-            (c4_w * 1.5, r2_h * 1.5)
+            snap_cw_resize_size(313.0 * 1.5 + 0.2, 187.0 * 1.5 - 0.2, 1.5, 1.5),
+            (313.0 * 1.5, 187.0 * 1.5)
+        );
+        assert_eq!(
+            snap_cw_resize_size(50.0, 30.0, 1.5, 1.5),
+            (120.0 * 1.5, 72.0 * 1.5)
+        );
+        assert_eq!(
+            snap_cw_resize_size(2000.0, 2000.0, 1.5, 1.5),
+            (720.0 * 1.5, 600.0 * 1.5)
         );
     }
 
@@ -2625,7 +2717,11 @@ mod tests {
         let mut metrics = DesktopGridMetrics::default();
         metrics.dpi_scale_x = 1.0;
         metrics.dpi_scale_y = 1.0;
-        let cw = CustomWidgetInner {
+        metrics.work_left = 0;
+        metrics.work_top = 0;
+        metrics.work_w = 1920;
+        metrics.work_h = 1040;
+        let mut cw = CustomWidgetInner {
             hwnd: null_mut(),
             host_hwnd: 0,
             dcomp_host: null_mut(),
@@ -2649,6 +2745,7 @@ mod tests {
             resize_start_w: 280.0,
             resize_start_h: 160.0,
             resize_hovered: false,
+            last_drag_move_at: None,
             canvas_drag_notified: false,
             visible: true,
             fold_cfg: SpatialFoldConfig::default(),
@@ -2679,6 +2776,22 @@ mod tests {
         assert!(crate::spatial_zones::is_edit_mode());
         assert!(cw.is_point_on_resize_handle(276.0, 156.0));
         assert!(!cw.is_point_on_resize_handle(20.0, 20.0));
+
+        // Live spatial update (0° -> 10° -> 0°) recomputes fold_pad_x/y immediately
+        cw.logical_x = 40;
+        cw.logical_y = 80;
+        cw.fold_cfg.enabled = true;
+        cw.fold_cfg.max_angle_deg = 0.0;
+        cw.fold_pad_x = 0;
+        cw.fold_pad_y = 0;
+        cw.apply_live_spatial_update(&crate::ipc::LiveSpatialUpdate::MaxAngle(10.0));
+        assert!(
+            cw.fold_pad_x > 0 || cw.fold_pad_y > 0,
+            "live MaxAngle 0 -> 10 must expand custom widget fold_pad_x/y"
+        );
+        cw.apply_live_spatial_update(&crate::ipc::LiveSpatialUpdate::MaxAngle(0.0));
+        assert_eq!((cw.fold_pad_x, cw.fold_pad_y), (0, 0));
+
         if !prev {
             let _ = crate::spatial_zones::toggle_edit_mode();
         }

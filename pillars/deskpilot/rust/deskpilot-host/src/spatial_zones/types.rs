@@ -84,6 +84,8 @@ pub(crate) const CTX_CORNER_ROUNDED: u32 = 3170;
 pub(crate) const CTX_CORNER_SOFT: u32 = 3171;
 pub(crate) const CTX_CORNER_SHARP: u32 = 3172;
 
+pub(crate) const CTX_MOVE_TO_PAGE_BASE: u32 = 3180;
+
 /// Which horizontal wing (or full-desktop free coordinate space) a 3D Bento card anchors to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ZoneWing {
@@ -452,4 +454,5 @@ pub(crate) struct BentoResolvedCard {
     pub icon_size_override: i32,
     pub layout: CompactZoneLayout,
     pub items: Vec<SpatialZoneItem>,
+    pub page_index: u8,
 }

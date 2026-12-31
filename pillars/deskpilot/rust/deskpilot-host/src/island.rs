@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -54,7 +54,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::clipboard::{read_system_clipboard_text, write_system_clipboard_text};
+use crate::clipboard::{
+    read_system_clipboard_text, write_system_clipboard_files, write_system_clipboard_text,
+};
 use crate::config::{
     DesktopGridMetrics, DesktopWidgetsConfig, DynamicIslandConfig, TodoItemConfig,
     save_dynamic_island_flag, save_todo_items_to_config,
@@ -100,8 +102,11 @@ const TIMER_CARET_ID: usize = 15;
 const TIMER_MEDIA_FEEDBACK_ID: usize = 16;
 const TIMER_MEDIA_FEEDBACK_LATE_ID: usize = 17;
 const TIMER_EXPANDED_WATCH_ID: usize = 18;
+const TIMER_SHELF_FEEDBACK_ID: usize = 19;
 const EXPANDED_AUTO_COLLAPSE_DEBOUNCE_MS: u128 = 260;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
+const MK_LBUTTON_MASK: usize = 0x0001;
 const HTCLIENT_VAL: i32 = 1;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const IDC_IBEAM: *const u16 = 32513 as *const u16;
@@ -134,6 +139,7 @@ const WKS_FULL: [&str; 7] = [
 mod layout;
 mod notify;
 mod render;
+mod shelf;
 
 #[allow(unused_imports)]
 pub use layout::{
@@ -144,6 +150,8 @@ pub use layout::{
 use layout::format_local_clock_and_date;
 pub use notify::should_suppress_for_fullscreen;
 use notify::{activate_alert_target, start_notification_monitor, stop_notification_monitor};
+#[allow(unused_imports)]
+pub use shelf::{ShelfHitTarget, ShelfItem, ShelfState};
 
 // --- Island UI State & DirectComposition Renderer ---
 
@@ -201,6 +209,11 @@ struct IslandInner {
     hover_target: Option<ExpandedHitTarget>,
     pressed_target: Option<ExpandedHitTarget>,
     mouse_tracking: bool,
+    shelf: ShelfState,
+    shelf_ole: Option<shelf::ShelfOleRegistration>,
+    pre_shelf_mode: IslandMode,
+    shelf_hover_target: Option<ShelfHitTarget>,
+    shelf_pressed_target: Option<ShelfHitTarget>,
 }
 
 fn is_desktop_shell_window(hwnd: HWND) -> bool {
@@ -376,11 +389,89 @@ impl IslandInner {
         };
     }
 
+    fn is_drag_active(&self) -> bool {
+        shelf::should_block_auto_collapse(&self.shelf, shelf::is_global_drag_active())
+    }
+
+    fn hit_test_shelf_client(&self, x: f32, y: f32) -> ShelfHitTarget {
+        if self.mode != IslandMode::Shelf || self.hwnd.is_null() {
+            return ShelfHitTarget::None;
+        }
+        let mut rc: RECT = unsafe { core::mem::zeroed() };
+        if unsafe { GetClientRect(self.hwnd, &mut rc) } == 0 {
+            return ShelfHitTarget::None;
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        shelf::hit_test_shelf_point(x, y, w, h, self.dpi(), &self.shelf)
+    }
+
+    fn sync_shelf_ole_registration(&mut self) {
+        if self.cfg.shelf_enabled && !self.hwnd.is_null() {
+            if self.shelf_ole.is_none() {
+                self.shelf_ole = Some(shelf::ShelfOleRegistration::register(self.hwnd));
+            }
+        } else if self.shelf_ole.is_some() {
+            self.shelf_ole.take();
+        }
+    }
+
+    fn enter_shelf_mode(&mut self) {
+        if !self.cfg.shelf_enabled {
+            return;
+        }
+        if !self.hwnd.is_null() {
+            unsafe { KillTimer(self.hwnd, TIMER_ALERT_DISMISS_ID) };
+        }
+        self.active_alert = None;
+        self.alert_shown_at = None;
+        if self.mode != IslandMode::Shelf {
+            self.pre_shelf_mode = match self.mode {
+                IslandMode::Expanded => IslandMode::Expanded,
+                IslandMode::Collapsed => IslandMode::Collapsed,
+                IslandMode::Alert => {
+                    if self.cfg.expanded {
+                        IslandMode::Expanded
+                    } else {
+                        IslandMode::Collapsed
+                    }
+                }
+                IslandMode::Shelf => self.pre_shelf_mode,
+            };
+            self.capture_topmost_live_backdrop(IslandMode::Shelf);
+            self.mode = IslandMode::Shelf;
+            self.apply_mode_geometry(true);
+        } else {
+            self.present_glass();
+        }
+    }
+
+    fn leave_shelf_mode(&mut self, next_mode: IslandMode) {
+        if self.mode != IslandMode::Shelf {
+            return;
+        }
+        self.shelf.inbound_drag_hover = false;
+        self.shelf.drag_candidate = None;
+        self.shelf_hover_target = None;
+        self.shelf_pressed_target = None;
+        self.clear_topmost_live_backdrop();
+        self.mode = next_mode;
+        if next_mode == IslandMode::Collapsed {
+            self.cfg.expanded = false;
+            let _ = save_dynamic_island_flag(None, "Expanded", false);
+            ipc::notify_console_host_refresh("island");
+        } else if next_mode == IslandMode::Expanded {
+            self.mark_expanded_entered();
+        }
+        self.last_collapsed_sig = 0;
+        self.apply_mode_geometry(true);
+    }
+
     fn sync_expanded_watch_timer(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
-        let want = self.mode == IslandMode::Expanded;
+        let want = self.mode == IslandMode::Expanded && !self.is_drag_active();
         if want {
             if self.expanded_at.is_none() {
                 self.mark_expanded_entered();
@@ -394,10 +485,12 @@ impl IslandInner {
                 self.expanded_watch_timer_active = false;
                 unsafe { KillTimer(self.hwnd, TIMER_EXPANDED_WATCH_ID) };
             }
-            self.expanded_at = None;
-            self.expanded_baseline_fg = 0;
-            self.hover_target = None;
-            self.pressed_target = None;
+            if self.mode != IslandMode::Expanded {
+                self.expanded_at = None;
+                self.expanded_baseline_fg = 0;
+                self.hover_target = None;
+                self.pressed_target = None;
+            }
         }
     }
 
@@ -418,7 +511,7 @@ impl IslandInner {
     }
 
     fn maybe_auto_collapse_for_external_foreground(&mut self) -> bool {
-        if self.mode != IslandMode::Expanded || self.hwnd.is_null() {
+        if self.mode != IslandMode::Expanded || self.hwnd.is_null() || self.is_drag_active() {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() };
@@ -543,7 +636,7 @@ impl IslandInner {
         } else {
             self.todo_edit.handle_ime_end_composition();
             self.todo_input.clone_from(&self.todo_edit.text);
-            if self.mode != IslandMode::Alert {
+            if !matches!(self.mode, IslandMode::Alert | IslandMode::Shelf) {
                 self.clear_topmost_live_backdrop();
             }
         }
@@ -578,7 +671,7 @@ impl IslandInner {
                 KillTimer(self.hwnd, TIMER_CARET_ID);
                 disable_ime_for_window(self.hwnd);
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as i32);
-                if self.mode != IslandMode::Alert {
+                if !matches!(self.mode, IslandMode::Alert | IslandMode::Shelf) {
                     ISLAND_ZORDER_UNLOCKED.with(|c| c.set(true));
                     SetWindowPos(
                         self.hwnd,
@@ -675,10 +768,11 @@ impl IslandInner {
         if self.hwnd.is_null() {
             return;
         }
-        // Only transient Alert banners or active inline text input stay topmost;
-        // both Collapsed and Expanded desktop Island stay pinned cleanly above WorkerW/Progman
-        // so Expanded Island NEVER covers normal browser/work windows!
-        let want_topmost = self.mode == IslandMode::Alert || self.todo_input_focused;
+        // Transient Alert banners, active File Shelf, or inline text input stay topmost so users
+        // can drop files from/to WeChat/Browser/Explorer cleanly; Collapsed & Expanded desktop
+        // Island stay pinned cleanly above WorkerW/Progman.
+        let want_topmost =
+            matches!(self.mode, IslandMode::Alert | IslandMode::Shelf) || self.todo_input_focused;
         unsafe {
             ISLAND_ZORDER_UNLOCKED.with(|c| c.set(true));
             if want_topmost {
@@ -725,6 +819,11 @@ impl IslandInner {
             self.album_art.clear();
             self.hover_target = None;
             self.pressed_target = None;
+        }
+        if self.mode != IslandMode::Shelf {
+            self.shelf_hover_target = None;
+            self.shelf_pressed_target = None;
+            self.shelf.drag_candidate = None;
         }
         self.sync_perf_timer();
         self.sync_expanded_watch_timer();
@@ -849,6 +948,8 @@ impl Drop for IslandInner {
             }
             self.dcomp_host = null_mut();
         }
+        // Revoke OLE IDropTarget & uninitialize OLE BEFORE DestroyWindow(self.hwnd)!
+        self.shelf_ole.take();
         if !self.hwnd.is_null() {
             unsafe {
                 KillTimer(self.hwnd, TIMER_CLOCK_ID);
@@ -859,6 +960,7 @@ impl Drop for IslandInner {
                 KillTimer(self.hwnd, TIMER_MEDIA_FEEDBACK_ID);
                 KillTimer(self.hwnd, TIMER_MEDIA_FEEDBACK_LATE_ID);
                 KillTimer(self.hwnd, TIMER_EXPANDED_WATCH_ID);
+                KillTimer(self.hwnd, TIMER_SHELF_FEEDBACK_ID);
                 DestroyWindow(self.hwnd);
             }
             self.hwnd = null_mut();
@@ -871,6 +973,60 @@ thread_local! {
     static LAST_ISLAND_SYNC_SIG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ISLAND_ZORDER_UNLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ISLAND_INPUT_FOCUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(self) fn handle_shelf_drag_enter() {
+    ACTIVE_ISLAND.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(isl) = guard.as_mut() {
+                if !isl.cfg.shelf_enabled {
+                    return;
+                }
+                isl.shelf.inbound_drag_hover = true;
+                isl.sync_expanded_watch_timer();
+                isl.enter_shelf_mode();
+            }
+        }
+    });
+}
+
+pub(self) fn handle_shelf_drag_leave() {
+    ACTIVE_ISLAND.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(isl) = guard.as_mut() {
+                isl.shelf.inbound_drag_hover = false;
+                if isl.mode == IslandMode::Shelf && isl.shelf.is_empty() {
+                    let restore = isl.pre_shelf_mode;
+                    isl.leave_shelf_mode(restore);
+                } else {
+                    isl.sync_expanded_watch_timer();
+                    if isl.mode == IslandMode::Shelf {
+                        isl.present_glass();
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub(self) fn handle_shelf_drop(paths: Vec<String>) {
+    ACTIVE_ISLAND.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(isl) = guard.as_mut() {
+                isl.shelf.inbound_drag_hover = false;
+                if !isl.cfg.shelf_enabled {
+                    return;
+                }
+                let added = isl.shelf.add_paths(&paths);
+                isl.shelf.mark_drop_feedback(added, Instant::now());
+                isl.last_collapsed_sig = 0;
+                if !isl.hwnd.is_null() {
+                    unsafe { SetTimer(isl.hwnd, TIMER_SHELF_FEEDBACK_ID, 1850, None) };
+                }
+                isl.enter_shelf_mode();
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn island_wnd_proc(
@@ -953,13 +1109,27 @@ unsafe extern "system" fn island_wnd_proc(
                 return 0;
             }
             if wparam == TIMER_EXPANDED_WATCH_ID {
-                if crate::desktop::is_host_suspended() {
+                if crate::desktop::is_host_suspended() || shelf::is_global_drag_active() {
                     return 0;
                 }
                 ACTIVE_ISLAND.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(isl) = guard.as_mut() {
                             let _ = isl.maybe_auto_collapse_for_external_foreground();
+                        }
+                    }
+                });
+                return 0;
+            }
+            if wparam == TIMER_SHELF_FEEDBACK_ID {
+                unsafe { KillTimer(hwnd, TIMER_SHELF_FEEDBACK_ID) };
+                ACTIVE_ISLAND.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(isl) = guard.as_mut() {
+                            isl.shelf.clear_feedback();
+                            if isl.mode == IslandMode::Shelf {
+                                isl.present_glass();
+                            }
                         }
                     }
                 });
@@ -987,10 +1157,10 @@ unsafe extern "system" fn island_wnd_proc(
                                     WM_ISLAND_WEATHER_DONE,
                                 );
                             }
-                            if isl.mode == IslandMode::Alert {
+                            if matches!(isl.mode, IslandMode::Alert | IslandMode::Shelf) {
                                 let fg_now = unsafe { GetForegroundWindow() as usize };
                                 if fg_now != isl.alert_captured_fg {
-                                    isl.capture_topmost_live_backdrop(IslandMode::Alert);
+                                    isl.capture_topmost_live_backdrop(isl.mode);
                                 }
                             }
                             // Avoid redundant 1Hz full DComp redraw when collapsed and static
@@ -1003,6 +1173,8 @@ unsafe extern "system" fn island_wnd_proc(
                                     isl.media.has_session,
                                     isl.media.is_playing,
                                     isl.todo_items.len(),
+                                    isl.cfg.shelf_enabled,
+                                    isl.shelf.len(),
                                 ));
                                 if sig == isl.last_collapsed_sig {
                                     return;
@@ -1027,8 +1199,10 @@ unsafe extern "system" fn island_wnd_proc(
                     cell.try_borrow()
                         .ok()
                         .and_then(|g| {
-                            g.as_ref()
-                                .map(|isl| isl.mode != IslandMode::Alert && !isl.todo_input_focused)
+                            g.as_ref().map(|isl| {
+                                !matches!(isl.mode, IslandMode::Alert | IslandMode::Shelf)
+                                    && !isl.todo_input_focused
+                            })
                         })
                         .unwrap_or(false)
                 })
@@ -1098,6 +1272,12 @@ unsafe extern "system" fn island_wnd_proc(
                                         _ => IDC_HAND,
                                     }
                                 }
+                                IslandMode::Shelf => {
+                                    match isl.hit_test_shelf_client(pt.x as f32, pt.y as f32) {
+                                        ShelfHitTarget::None => IDC_ARROW,
+                                        _ => IDC_HAND,
+                                    }
+                                }
                             })
                         })
                         .unwrap_or(IDC_ARROW)
@@ -1115,6 +1295,8 @@ unsafe extern "system" fn island_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let lbtn_down = (wparam & MK_LBUTTON_MASK) != 0;
+            let mut outbound_drag_paths: Option<Vec<String>> = None;
             ACTIVE_ISLAND.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(isl) = guard.as_mut() {
@@ -1140,6 +1322,84 @@ unsafe extern "system" fn island_wnd_proc(
                                 isl.hover_target = next_hover;
                                 isl.present_glass();
                             }
+                        } else if isl.mode == IslandMode::Shelf {
+                            if let Some(cand) = isl.shelf.drag_candidate {
+                                if !lbtn_down {
+                                    isl.shelf.drag_candidate = None;
+                                } else {
+                                    let thresh = shelf::SHELF_DRAG_THRESHOLD_DIP * isl.dpi();
+                                    let dx = x - cand.start_x;
+                                    let dy = y - cand.start_y;
+                                    if dx * dx + dy * dy >= thresh * thresh {
+                                        isl.shelf.drag_candidate = None;
+                                        let paths = match cand.kind {
+                                            shelf::ShelfDragKind::Single(idx) => isl
+                                                .shelf
+                                                .items
+                                                .get(idx)
+                                                .map(|it| vec![it.path.clone()])
+                                                .unwrap_or_default(),
+                                            shelf::ShelfDragKind::All => isl.shelf.all_paths(),
+                                        };
+                                        if !paths.is_empty() {
+                                            isl.shelf.outbound_drag_active = true;
+                                            isl.sync_expanded_watch_timer();
+                                            isl.present_glass();
+                                            outbound_drag_paths = Some(paths);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            let hit = isl.hit_test_shelf_client(x, y);
+                            let next_hover = if hit == ShelfHitTarget::None {
+                                None
+                            } else {
+                                Some(hit)
+                            };
+                            if next_hover != isl.shelf_hover_target {
+                                isl.shelf_hover_target = next_hover;
+                                isl.present_glass();
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(paths) = outbound_drag_paths {
+                // Release our capture & RefCell borrow BEFORE DoDragDrop's nested modal loop!
+                unsafe { ReleaseCapture() };
+                let (dropped, _) = shelf::start_outbound_drag(&paths);
+                ACTIVE_ISLAND.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(isl) = guard.as_mut() {
+                            isl.shelf.outbound_drag_active = false;
+                            isl.shelf_pressed_target = None;
+                            isl.shelf_hover_target = None;
+                            if dropped {
+                                isl.shelf.mark_custom_feedback(
+                                    format!("已拖出 {} 项文件", paths.len()),
+                                    Instant::now(),
+                                );
+                                if !isl.hwnd.is_null() {
+                                    unsafe { SetTimer(isl.hwnd, TIMER_SHELF_FEEDBACK_ID, 1850, None) };
+                                }
+                            }
+                            isl.sync_expanded_watch_timer();
+                            isl.present_glass();
+                        }
+                    }
+                });
+            }
+            0
+        }
+        WM_CAPTURECHANGED_MSG => {
+            ACTIVE_ISLAND.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(isl) = guard.as_mut() {
+                        isl.shelf.drag_candidate = None;
+                        if isl.shelf_pressed_target.take().is_some() && isl.mode == IslandMode::Shelf
+                        {
+                            isl.present_glass();
                         }
                     }
                 }
@@ -1151,9 +1411,14 @@ unsafe extern "system" fn island_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(isl) = guard.as_mut() {
                         isl.mouse_tracking = false;
-                        let changed = isl.hover_target.take().is_some()
+                        let exp_changed = isl.hover_target.take().is_some()
                             | isl.pressed_target.take().is_some();
-                        if changed && isl.mode == IslandMode::Expanded {
+                        let shelf_changed = isl.shelf_hover_target.take().is_some()
+                            | (isl.shelf.drag_candidate.is_none()
+                                && isl.shelf_pressed_target.take().is_some());
+                        if (exp_changed && isl.mode == IslandMode::Expanded)
+                            || (shelf_changed && isl.mode == IslandMode::Shelf)
+                        {
                             isl.present_glass();
                         }
                     }
@@ -1164,6 +1429,7 @@ unsafe extern "system" fn island_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut capture_hwnd: Option<HWND> = None;
             ACTIVE_ISLAND.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(isl) = guard.as_mut() {
@@ -1180,10 +1446,46 @@ unsafe extern "system" fn island_wnd_proc(
                                 isl.pressed_target = next_pressed;
                                 isl.present_glass();
                             }
+                        } else if isl.mode == IslandMode::Shelf {
+                            let hit = isl.hit_test_shelf_client(x, y);
+                            let next_pressed = if hit == ShelfHitTarget::None {
+                                None
+                            } else {
+                                Some(hit)
+                            };
+                            isl.shelf.drag_candidate = match hit {
+                                ShelfHitTarget::Card(idx) => {
+                                    capture_hwnd = Some(hwnd);
+                                    Some(shelf::ShelfDragCandidate {
+                                        start_x: x,
+                                        start_y: y,
+                                        kind: shelf::ShelfDragKind::Single(idx),
+                                    })
+                                }
+                                ShelfHitTarget::DragAll if !isl.shelf.is_empty() => {
+                                    capture_hwnd = Some(hwnd);
+                                    Some(shelf::ShelfDragCandidate {
+                                        start_x: x,
+                                        start_y: y,
+                                        kind: shelf::ShelfDragKind::All,
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if next_pressed != isl.shelf_pressed_target
+                                || next_pressed != isl.shelf_hover_target
+                            {
+                                isl.shelf_hover_target = next_pressed;
+                                isl.shelf_pressed_target = next_pressed;
+                                isl.present_glass();
+                            }
                         }
                     }
                 }
             });
+            if let Some(ch) = capture_hwnd {
+                unsafe { SetCapture(ch) };
+            }
             0
         }
         WM_IME_SETCONTEXT => {
@@ -1362,6 +1664,23 @@ unsafe extern "system" fn island_wnd_proc(
                                 isl.todo_scroll -= 1;
                                 isl.present_glass();
                             }
+                        } else if isl.mode == IslandMode::Shelf && !isl.shelf.is_empty() {
+                            let mut rc: RECT = unsafe { core::mem::zeroed() };
+                            if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+                                let w = (rc.right - rc.left) as f32;
+                                let h = (rc.bottom - rc.top) as f32;
+                                let lay = shelf::compute_shelf_layout(
+                                    w,
+                                    h,
+                                    isl.dpi(),
+                                    isl.shelf.len(),
+                                    isl.shelf.scroll_offset,
+                                );
+                                let step = if delta < 0 { 1 } else { -1 };
+                                if isl.shelf.scroll_by(step, lay.visible_slots) {
+                                    isl.present_glass();
+                                }
+                            }
                         }
                     }
                 }
@@ -1379,6 +1698,8 @@ unsafe extern "system" fn island_wnd_proc(
             let mut open_console_tab: Option<i32> = None;
             let mut open_downloads = false;
             let mut activate_target: Option<IslandAlertInfo> = None;
+            let mut release_capture = false;
+            let mut copy_shelf_paths: Option<Vec<String>> = None;
 
             ACTIVE_ISLAND.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -1386,8 +1707,23 @@ unsafe extern "system" fn island_wnd_proc(
                 };
                 if let Some(isl) = guard.as_mut() {
                     let dpi = isl.dpi();
+                    if isl.shelf.drag_candidate.take().is_some() {
+                        release_capture = true;
+                    }
                     match isl.mode {
                         IslandMode::Collapsed => {
+                            if shelf::hit_test_collapsed_shelf_badge(
+                                x,
+                                y,
+                                w,
+                                h,
+                                dpi,
+                                isl.shelf.len(),
+                                isl.cfg.shelf_enabled,
+                            ) {
+                                isl.enter_shelf_mode();
+                                return;
+                            }
                             unsafe { KillTimer(hwnd, TIMER_ALERT_DISMISS_ID) };
                             isl.mode = IslandMode::Expanded;
                             isl.cfg.expanded = true;
@@ -1456,6 +1792,13 @@ unsafe extern "system" fn island_wnd_proc(
                                 ExpandedHitTarget::OpenSettings => {
                                     open_console_tab = Some(9);
                                     if had_pressed {
+                                        isl.present_glass();
+                                    }
+                                }
+                                ExpandedHitTarget::OpenShelf => {
+                                    if isl.cfg.shelf_enabled {
+                                        isl.enter_shelf_mode();
+                                    } else if had_pressed {
                                         isl.present_glass();
                                     }
                                 }
@@ -1536,9 +1879,97 @@ unsafe extern "system" fn island_wnd_proc(
                                 }
                             }
                         }
+                        IslandMode::Shelf => {
+                            let had_pressed = isl.shelf_pressed_target.take().is_some();
+                            let target = shelf::hit_test_shelf_point(x, y, w, h, dpi, &isl.shelf);
+                            match target {
+                                ShelfHitTarget::Collapse => {
+                                    isl.leave_shelf_mode(IslandMode::Collapsed);
+                                }
+                                ShelfHitTarget::Clear => {
+                                    isl.shelf.clear();
+                                    isl.last_collapsed_sig = 0;
+                                    isl.present_glass();
+                                }
+                                ShelfHitTarget::DragAll => {
+                                    let paths = isl.shelf.all_paths();
+                                    if !paths.is_empty() {
+                                        copy_shelf_paths = Some(paths);
+                                    } else if had_pressed {
+                                        isl.present_glass();
+                                    }
+                                }
+                                ShelfHitTarget::CardRemove(idx) => {
+                                    if isl.shelf.remove_at(idx).is_some() {
+                                        let lay = shelf::compute_shelf_layout(
+                                            w,
+                                            h,
+                                            dpi,
+                                            isl.shelf.len(),
+                                            isl.shelf.scroll_offset,
+                                        );
+                                        isl.shelf.clamp_scroll(lay.visible_slots);
+                                        isl.last_collapsed_sig = 0;
+                                    }
+                                    isl.present_glass();
+                                }
+                                ShelfHitTarget::ScrollLeft => {
+                                    let lay = shelf::compute_shelf_layout(
+                                        w,
+                                        h,
+                                        dpi,
+                                        isl.shelf.len(),
+                                        isl.shelf.scroll_offset,
+                                    );
+                                    if isl.shelf.scroll_by(-1, lay.visible_slots) || had_pressed {
+                                        isl.present_glass();
+                                    }
+                                }
+                                ShelfHitTarget::ScrollRight => {
+                                    let lay = shelf::compute_shelf_layout(
+                                        w,
+                                        h,
+                                        dpi,
+                                        isl.shelf.len(),
+                                        isl.shelf.scroll_offset,
+                                    );
+                                    if isl.shelf.scroll_by(1, lay.visible_slots) || had_pressed {
+                                        isl.present_glass();
+                                    }
+                                }
+                                ShelfHitTarget::Card(_) | ShelfHitTarget::None => {
+                                    if had_pressed {
+                                        isl.present_glass();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
+
+            if release_capture {
+                unsafe { ReleaseCapture() };
+            }
+            if let Some(paths) = copy_shelf_paths {
+                let ok = write_system_clipboard_files(&paths);
+                ACTIVE_ISLAND.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(isl) = guard.as_mut() {
+                            if ok {
+                                isl.shelf.mark_custom_feedback(
+                                    format!("已复制 {} 项 (可按住拖出)", paths.len()),
+                                    Instant::now(),
+                                );
+                                if !isl.hwnd.is_null() {
+                                    unsafe { SetTimer(isl.hwnd, TIMER_SHELF_FEEDBACK_ID, 1850, None) };
+                                }
+                            }
+                            isl.present_glass();
+                        }
+                    }
+                });
+            }
 
             if let Some(info) = activate_target {
                 activate_alert_target(&info);
@@ -1673,6 +2104,8 @@ impl DynamicIslandManager {
             let old_rect = compute_island_rect(old_mode, &isl.cfg, &isl.metrics);
             let next_mode = if isl.mode == IslandMode::Alert {
                 IslandMode::Alert
+            } else if isl.mode == IslandMode::Shelf && resolved_cfg.shelf_enabled {
+                IslandMode::Shelf
             } else if cfg.expanded {
                 IslandMode::Expanded
             } else {
@@ -1681,6 +2114,7 @@ impl DynamicIslandManager {
             let new_rect = compute_island_rect(next_mode, &resolved_cfg, metrics);
 
             isl.cfg = resolved_cfg.clone();
+            isl.sync_shelf_ole_registration();
             isl.widgets_cfg = widgets_cfg.clone();
             isl.metrics = *metrics;
             isl.host_hwnd = host_hwnd;
@@ -1836,7 +2270,13 @@ impl DynamicIslandManager {
                 hover_target: None,
                 pressed_target: None,
                 mouse_tracking: false,
+                shelf: ShelfState::default(),
+                shelf_ole: None,
+                pre_shelf_mode: mode,
+                shelf_hover_target: None,
+                shelf_pressed_target: None,
             };
+            inner.sync_shelf_ole_registration();
             inner.refresh_media();
             inner.apply_mode_geometry(visible);
             ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -1883,7 +2323,7 @@ impl DynamicIslandManager {
         ACTIVE_ISLAND.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(isl) = guard.as_mut() {
-                    if isl.mode == IslandMode::Expanded {
+                    if matches!(isl.mode, IslandMode::Expanded | IslandMode::Shelf) {
                         return;
                     }
                     // Never let a generic Windows Toast ("toast") clobber an active specific-app
@@ -2137,6 +2577,11 @@ mod tests {
             hover_target: None,
             pressed_target: None,
             mouse_tracking: false,
+            shelf: ShelfState::default(),
+            shelf_ole: None,
+            pre_shelf_mode: IslandMode::Expanded,
+            shelf_hover_target: None,
+            shelf_pressed_target: None,
         };
 
         // 1. Live Chinese IME pre-edit & commit + caret index

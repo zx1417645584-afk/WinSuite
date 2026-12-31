@@ -703,9 +703,127 @@ impl Default for QuickHideConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopPagesConfig {
+    pub enabled: bool,
+    pub page_count: u8,
+    pub active_page: u8,
+    pub page_names: Vec<String>,
+    pub zone_pages: HashMap<String, u8>,
+    pub tile_pages: HashMap<String, u8>,
+    pub widget_pages: HashMap<String, u8>,
+    pub pinned_widgets: Vec<String>,
+    pub show_indicator: bool,
+}
+
+impl Default for DesktopPagesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            page_count: 3,
+            active_page: 0,
+            page_names: vec![
+                "主桌面".to_string(),
+                "纯净画布".to_string(),
+                "扩展区".to_string(),
+            ],
+            zone_pages: HashMap::new(),
+            tile_pages: HashMap::new(),
+            widget_pages: HashMap::new(),
+            pinned_widgets: Vec::new(),
+            show_indicator: true,
+        }
+    }
+}
+
+impl DesktopPagesConfig {
+    #[inline]
+    pub fn clamped_page_count(&self) -> u8 {
+        self.page_count.clamp(1, 5)
+    }
+
+    #[inline]
+    pub fn clamped_active_page(&self) -> u8 {
+        let max_idx = self.clamped_page_count().saturating_sub(1);
+        self.active_page.min(max_idx)
+    }
+
+    pub fn page_name(&self, page: u8) -> String {
+        if let Some(name) = self.page_names.get(page as usize) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        match page {
+            0 => "主桌面".to_string(),
+            1 => "纯净画布".to_string(),
+            2 => "扩展区".to_string(),
+            n => format!("第 {} 页", n + 1),
+        }
+    }
+
+    pub fn zone_page(&self, zone_id: &str) -> u8 {
+        let key = zone_id.trim().to_ascii_lowercase();
+        let max_idx = self.clamped_page_count().saturating_sub(1);
+        self.zone_pages.get(&key).copied().unwrap_or(0).min(max_idx)
+    }
+
+    pub fn tile_page(&self, tile_id: &str) -> u8 {
+        let key = tile_id.trim().to_ascii_lowercase();
+        let max_idx = self.clamped_page_count().saturating_sub(1);
+        self.tile_pages.get(&key).copied().unwrap_or(0).min(max_idx)
+    }
+
+    pub fn widget_page(&self, widget_key: &str) -> u8 {
+        let key = widget_key.trim().to_ascii_lowercase();
+        let max_idx = self.clamped_page_count().saturating_sub(1);
+        self.widget_pages.get(&key).copied().unwrap_or(0).min(max_idx)
+    }
+
+    pub fn is_widget_pinned(&self, widget_key: &str) -> bool {
+        let key = widget_key.trim();
+        !key.is_empty()
+            && self
+                .pinned_widgets
+                .iter()
+                .any(|w| w.trim().eq_ignore_ascii_case(key))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkDrawerConfig {
+    pub enabled: bool,
+    pub edge_reveal_enabled: bool,
+    pub edge_reveal_delay_ms: u32,
+    pub hotkey: String,
+    pub drawer_width_dip: i32,
+    pub pinned_urls: Vec<String>,
+    pub source_chrome: bool,
+    pub source_edge: bool,
+    pub suppress_in_fullscreen: bool,
+}
+
+impl Default for BookmarkDrawerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            edge_reveal_enabled: true,
+            edge_reveal_delay_ms: 200,
+            hotkey: "Alt+B".to_string(),
+            drawer_width_dip: 340,
+            pinned_urls: Vec::new(),
+            source_chrome: true,
+            source_edge: true,
+            suppress_in_fullscreen: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub show_zone_frames: bool,
+    pub auto_adapt_layout: bool,
     pub zone_frame_style: String,
     #[allow(dead_code)]
     pub global_skin: String,
@@ -756,6 +874,8 @@ pub struct HostConfig {
     pub radial_menu: RadialMenuConfig,
     pub launchpad: LaunchpadConfig,
     pub quick_hide: QuickHideConfig,
+    pub desktop_pages: DesktopPagesConfig,
+    pub bookmark_drawer: BookmarkDrawerConfig,
     pub zones: Vec<ZoneConfig>,
     pub pinned_single_tiles: Vec<PinnedSingleTileConfig>,
 }
@@ -764,6 +884,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             show_zone_frames: true,
+            auto_adapt_layout: true,
             zone_frame_style: "liquid".to_string(),
             global_skin: "liquid".to_string(),
             glass_backdrop_quality: "balanced".to_string(),
@@ -802,6 +923,8 @@ impl Default for HostConfig {
             radial_menu: RadialMenuConfig::default(),
             launchpad: LaunchpadConfig::default(),
             quick_hide: QuickHideConfig::default(),
+            desktop_pages: DesktopPagesConfig::default(),
+            bookmark_drawer: BookmarkDrawerConfig::default(),
             zones: Vec::new(),
             pinned_single_tiles: Vec::new(),
         }
@@ -1037,6 +1160,9 @@ pub fn parse_host_config_json(json: &str) -> HostConfig {
     let mut widgets_material_style_explicit: Option<String> = None;
     if let Some(b) = find_json_bool(json, "ShowDesktopZoneFrames") {
         cfg.show_zone_frames = b;
+    }
+    if let Some(b) = find_json_bool(json, "AutoAdaptLayout") {
+        cfg.auto_adapt_layout = b;
     }
     if let Some(s) = find_json_string(json, "ZoneFrameStyle") {
         if !s.is_empty() {
@@ -1509,6 +1635,87 @@ pub fn parse_host_config_json(json: &str) -> HostConfig {
         if let Some(v) = find_json_i32(qh_obj, "AutoHideDelaySeconds") { cfg.quick_hide.auto_hide_delay_seconds = v.clamp(2, 600); }
         if let Some(b) = find_json_bool(qh_obj, "HideZoneFramesToo") { cfg.quick_hide.hide_zone_frames_too = b; }
         if let Some(b) = find_json_bool(qh_obj, "ShowOnDesktopInput") { cfg.quick_hide.show_on_desktop_input = b; }
+    }
+    if let Some(dp_obj) = extract_json_object_block(json, "DesktopPages") {
+        if let Some(b) = find_json_bool(dp_obj, "Enabled") {
+            cfg.desktop_pages.enabled = b;
+        }
+        if let Some(v) = find_json_i32(dp_obj, "PageCount") {
+            cfg.desktop_pages.page_count = v.clamp(1, 5) as u8;
+        }
+        let max_page = cfg.desktop_pages.clamped_page_count().saturating_sub(1);
+        if let Some(v) = find_json_i32(dp_obj, "ActivePage") {
+            cfg.desktop_pages.active_page = v.clamp(0, max_page as i32) as u8;
+        } else {
+            cfg.desktop_pages.active_page = cfg.desktop_pages.active_page.min(max_page);
+        }
+        if let Some(arr) = extract_json_array_block(dp_obj, "PageNames") {
+            let parsed = parse_json_string_array(arr);
+            if !parsed.is_empty() {
+                cfg.desktop_pages.page_names = parsed;
+            }
+        }
+        if let Some(m_obj) = extract_json_object_block(dp_obj, "ZonePages") {
+            cfg.desktop_pages.zone_pages = parse_json_u8_page_map(m_obj, max_page);
+        }
+        if let Some(m_obj) = extract_json_object_block(dp_obj, "TilePages") {
+            cfg.desktop_pages.tile_pages = parse_json_u8_page_map(m_obj, max_page);
+        }
+        if let Some(m_obj) = extract_json_object_block(dp_obj, "WidgetPages") {
+            cfg.desktop_pages.widget_pages = parse_json_u8_page_map(m_obj, max_page);
+        }
+        if let Some(arr) = extract_json_array_block(dp_obj, "PinnedWidgets") {
+            let mut pinned = Vec::new();
+            for raw_k in parse_json_string_array(arr) {
+                let k = raw_k.trim().to_ascii_lowercase();
+                if !k.is_empty() && !pinned.iter().any(|p| p == &k) {
+                    pinned.push(k);
+                }
+            }
+            cfg.desktop_pages.pinned_widgets = pinned;
+        }
+        if let Some(b) = find_json_bool(dp_obj, "ShowIndicator") {
+            cfg.desktop_pages.show_indicator = b;
+        }
+    }
+    if let Some(bd_obj) = extract_json_object_block(json, "BookmarkDrawer") {
+        if let Some(b) = find_json_bool(bd_obj, "Enabled") {
+            cfg.bookmark_drawer.enabled = b;
+        }
+        if let Some(b) = find_json_bool(bd_obj, "EdgeRevealEnabled") {
+            cfg.bookmark_drawer.edge_reveal_enabled = b;
+        }
+        if let Some(v) = find_json_i32(bd_obj, "EdgeRevealDelayMs") {
+            cfg.bookmark_drawer.edge_reveal_delay_ms = v.clamp(0, 2000) as u32;
+        }
+        if let Some(s) = find_json_string(bd_obj, "Hotkey") {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                cfg.bookmark_drawer.hotkey = trimmed.to_string();
+            }
+        }
+        if let Some(v) = find_json_i32(bd_obj, "DrawerWidthDip") {
+            cfg.bookmark_drawer.drawer_width_dip = v.clamp(260, 560);
+        }
+        if let Some(arr) = extract_json_array_block(bd_obj, "PinnedUrls") {
+            let mut pinned = Vec::new();
+            for raw_u in parse_json_string_array(arr) {
+                let u = raw_u.trim().to_string();
+                if !u.is_empty() && !pinned.iter().any(|p: &String| p.eq_ignore_ascii_case(&u)) {
+                    pinned.push(u);
+                }
+            }
+            cfg.bookmark_drawer.pinned_urls = pinned;
+        }
+        if let Some(b) = find_json_bool(bd_obj, "SourceChrome") {
+            cfg.bookmark_drawer.source_chrome = b;
+        }
+        if let Some(b) = find_json_bool(bd_obj, "SourceEdge") {
+            cfg.bookmark_drawer.source_edge = b;
+        }
+        if let Some(b) = find_json_bool(bd_obj, "SuppressInFullscreen") {
+            cfg.bookmark_drawer.suppress_in_fullscreen = b;
+        }
     }
     if let Some(zones_arr) = extract_json_array_block(json, "Zones") {
         for obj in split_top_level_objects(zones_arr) {
@@ -2154,6 +2361,60 @@ fn parse_json_string_array(arr: &str) -> Vec<String> {
             out.push(s);
         }
         cursor = rest;
+    }
+    out
+}
+
+fn parse_json_u8_page_map(obj: &str, max_page: u8) -> HashMap<String, u8> {
+    let mut out = HashMap::new();
+    let trimmed = obj.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return out;
+    };
+    let mut cursor = inner.trim_start();
+    while !cursor.is_empty() {
+        cursor = cursor.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if cursor.is_empty() {
+            break;
+        }
+        let Some((raw_key, after_key)) = parse_json_string_literal(cursor) else {
+            break;
+        };
+        let rest = after_key.trim_start();
+        let Some(after_col) = rest.strip_prefix(':') else {
+            break;
+        };
+        let val_s = after_col.trim_start();
+        let end = val_s
+            .find(|c: char| !c.is_ascii_digit() && c != '-')
+            .unwrap_or(val_s.len());
+        if end > 0 {
+            if let Ok(parsed) = val_s[..end].parse::<i32>() {
+                let key = raw_key.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    out.insert(key, parsed.clamp(0, max_page as i32) as u8);
+                }
+            }
+            cursor = &val_s[end..];
+        } else if val_s.starts_with('{') {
+            let Some(block) = extract_balanced_block(val_s, '{', '}') else {
+                break;
+            };
+            cursor = &val_s[block.len()..];
+        } else if val_s.starts_with('[') {
+            let Some(block) = extract_balanced_block(val_s, '[', ']') else {
+                break;
+            };
+            cursor = &val_s[block.len()..];
+        } else if val_s.starts_with('"') {
+            let Some((_, after_val)) = parse_json_string_literal(val_s) else {
+                break;
+            };
+            cursor = after_val;
+        } else {
+            let skip = val_s.find([',', '}']).unwrap_or(val_s.len());
+            cursor = &val_s[skip..];
+        }
     }
     out
 }
@@ -2823,5 +3084,20 @@ mod tests {
         );
         assert_eq!(extreme.top_system_bar.top_margin_px, 4000);
         assert_eq!(extreme.top_system_bar.orientation, "horizontal");
+    }
+
+    #[test]
+    fn parses_auto_adapt_layout_flag_with_true_default() {
+        let def = HostConfig::default();
+        assert!(def.auto_adapt_layout);
+
+        let empty = parse_host_config_json("{}");
+        assert!(empty.auto_adapt_layout);
+
+        let off = parse_host_config_json(r#"{ "AutoAdaptLayout": false }"#);
+        assert!(!off.auto_adapt_layout);
+
+        let on = parse_host_config_json(r#"{ "AutoAdaptLayout": true }"#);
+        assert!(on.auto_adapt_layout);
     }
 }

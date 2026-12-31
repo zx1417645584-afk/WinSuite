@@ -436,6 +436,50 @@ pub fn save_launchpad_pinned_path(path: Option<&Path>, new_path: &str) -> bool {
     fs::write(target, updated).is_ok()
 }
 
+/// Losslessly updates `BookmarkDrawer.PinnedUrls` in `config.json` without touching unrelated keys.
+pub fn update_bookmark_drawer_pinned_urls_in_config_json(
+    json: &str,
+    pinned_urls: &[String],
+) -> Option<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for raw in pinned_urls {
+        let u = raw.trim();
+        if !u.is_empty() && !clean.iter().any(|existing| existing.eq_ignore_ascii_case(u)) {
+            clean.push(u.to_string());
+        }
+    }
+    if let Some(bd_obj) = extract_json_object_block(json, "BookmarkDrawer") {
+        let bd_offset = (bd_obj.as_ptr() as usize) - (json.as_ptr() as usize);
+        let updated_obj = upsert_string_array_field_in_object(bd_obj, "PinnedUrls", &clean)?;
+        let mut out = String::with_capacity(json.len() + updated_obj.len());
+        out.push_str(&json[..bd_offset]);
+        out.push_str(&updated_obj);
+        out.push_str(&json[bd_offset + bd_obj.len()..]);
+        return Some(out);
+    }
+    let arr_json = serialize_string_array(&clean);
+    let block = format!("{{ \"PinnedUrls\": {} }}", arr_json);
+    insert_top_level_raw_field(json, "BookmarkDrawer", &block)
+}
+
+/// Atomically persists `BookmarkDrawer.PinnedUrls` to `config.json` (creating minimal JSON if missing).
+pub fn save_bookmark_drawer_pinned_urls_to_config(
+    path: Option<&Path>,
+    pinned_urls: &[String],
+) -> Result<(), String> {
+    let owned_default = default_config_path();
+    let Some(target) = path.or(owned_default.as_deref()) else {
+        return Err("config path unavailable".to_string());
+    };
+    let raw = match fs::read_to_string(target) {
+        Ok(s) if !s.trim().is_empty() => s,
+        _ => "{}".to_string(),
+    };
+    let updated = update_bookmark_drawer_pinned_urls_in_config_json(&raw, pinned_urls)
+        .ok_or_else(|| "failed to update BookmarkDrawer.PinnedUrls in config.json".to_string())?;
+    write_config_atomic(target, &updated)
+}
+
 fn replace_bool_field_in_object(obj: &str, key: &str, val: bool) -> Option<String> {
     let trimmed = find_json_key_value_start(obj, key)?;
     let b_start = (trimmed.as_ptr() as usize) - (obj.as_ptr() as usize);
@@ -2510,6 +2554,96 @@ pub fn save_global_skin_to_config(config_path: &Path, skin: &str) -> Result<(), 
     let updated = update_global_skin_in_config_json(&raw, skin)
         .ok_or_else(|| "invalid config.json root object".to_string())?;
     write_config_atomic(config_path, &updated)
+}
+
+fn serialize_u8_map_sorted(map: &HashMap<String, u8>, max_page: u8) -> String {
+    let mut entries: Vec<(&String, u8)> = map
+        .iter()
+        .filter(|(k, _)| !k.trim().is_empty())
+        .map(|(k, &v)| (k, v.min(max_page)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    if entries.is_empty() {
+        return "{}".to_string();
+    }
+    let mut out = String::from("{");
+    for (idx, (k, v)) in entries.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(&json_escape_string(&k.trim().to_ascii_lowercase()));
+        out.push_str("\": ");
+        out.push_str(&v.to_string());
+    }
+    out.push('}');
+    out
+}
+
+fn serialize_desktop_pages_object(pages: &DesktopPagesConfig) -> String {
+    let count = pages.clamped_page_count();
+    let max_idx = count.saturating_sub(1);
+    let active = pages.clamped_active_page();
+    let names: Vec<String> = (0..count).map(|i| pages.page_name(i)).collect();
+    let mut pinned: Vec<String> = Vec::new();
+    for raw in &pages.pinned_widgets {
+        let k = raw.trim().to_ascii_lowercase();
+        if !k.is_empty() && !pinned.iter().any(|p| p == &k) {
+            pinned.push(k);
+        }
+    }
+    pinned.sort();
+
+    format!(
+        "{{\n    \"Enabled\": {},\n    \"PageCount\": {},\n    \"ActivePage\": {},\n    \"PageNames\": {},\n    \"ZonePages\": {},\n    \"TilePages\": {},\n    \"WidgetPages\": {},\n    \"PinnedWidgets\": {},\n    \"ShowIndicator\": {}\n  }}",
+        if pages.enabled { "true" } else { "false" },
+        count,
+        active,
+        serialize_string_array(&names),
+        serialize_u8_map_sorted(&pages.zone_pages, max_idx),
+        serialize_u8_map_sorted(&pages.tile_pages, max_idx),
+        serialize_u8_map_sorted(&pages.widget_pages, max_idx),
+        serialize_string_array(&pinned),
+        if pages.show_indicator { "true" } else { "false" },
+    )
+}
+
+/// Losslessly replaces or inserts the top-level `"DesktopPages"` JSON block without disturbing
+/// any other key, comment, or DPAPI field in `config.json`.
+pub fn update_desktop_pages_in_config_json(
+    json: &str,
+    pages: &DesktopPagesConfig,
+) -> Option<String> {
+    let obj_json = serialize_desktop_pages_object(pages);
+    if let Some(existing) = extract_json_object_block(json, "DesktopPages") {
+        let start = (existing.as_ptr() as usize) - (json.as_ptr() as usize);
+        let mut out = String::with_capacity(json.len() + obj_json.len());
+        out.push_str(&json[..start]);
+        out.push_str(&obj_json);
+        out.push_str(&json[start + existing.len()..]);
+        return Some(out);
+    }
+    insert_top_level_raw_field(json, "DesktopPages", &obj_json)
+}
+
+/// Atomically persists `DesktopPagesConfig` to `config.json`.
+pub fn save_desktop_pages_config(
+    path: Option<&Path>,
+    pages: &DesktopPagesConfig,
+) -> Result<(), String> {
+    let owned_default = default_config_path();
+    let Some(target) = path.or(owned_default.as_deref()) else {
+        return Err("APPDATA config path unavailable".to_string());
+    };
+    let raw = match fs::read_to_string(target) {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => "{}".to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".to_string(),
+        Err(e) => return Err(format!("failed to read config.json: {e}")),
+    };
+    let updated = update_desktop_pages_in_config_json(&raw, pages)
+        .ok_or_else(|| "invalid config.json root object".to_string())?;
+    write_config_atomic(target, &updated)
 }
 
 #[cfg(test)]

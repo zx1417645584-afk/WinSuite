@@ -5,7 +5,9 @@
     and update pillars\UPSTREAM_SYNC.json.
 
 .PARAMETER Pillars
-    Optional subset of pillars to sync: argus, rustyfiles, deskpilot. Defaults to all three.
+    Optional subset of pillars to sync: argus, rustyfiles, deskpilot.
+    Defaults to third-party upstream pillars (argus, rustyfiles) because deskpilot
+    is developed directly as a first-party pillar inside this monorepo.
 
 .PARAMETER DeskPilotLocalPath
     Optional local path to a DeskPilot git repository. When provided and present, archives
@@ -23,7 +25,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('argus', 'rustyfiles', 'deskpilot')]
-    [string[]]$Pillars = @('argus', 'rustyfiles', 'deskpilot'),
+    [string[]]$Pillars = @('argus', 'rustyfiles'),
 
     [string]$DeskPilotLocalPath = '',
 
@@ -92,29 +94,29 @@ try {
         $existing = Get-Content -Raw -Encoding UTF8 $ManifestPath | ConvertFrom-Json
         if ($existing.pillars) {
             foreach ($prop in $existing.pillars.PSObject.Properties) {
-                $manifest[$prop.Name] = [ordered]@{
-                    upstream_url   = $prop.Value.upstream_url
-                    branch         = $prop.Value.branch
-                    commit_sha     = $prop.Value.commit_sha
-                    license        = $prop.Value.license
-                    synced_at_utc  = $prop.Value.synced_at_utc
+                $entry = [ordered]@{}
+                foreach ($field in $prop.Value.PSObject.Properties) {
+                    $entry[$field.Name] = $field.Value
                 }
+                $manifest[$prop.Name] = $entry
             }
         }
     }
 
     $nowUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
-    # Always refresh winrust root metadata
-    $winrustBranch = (& git -C $RepoRoot rev-parse --abbrev-ref HEAD).Trim()
-    $winrustSha = (& git -C $RepoRoot rev-parse HEAD).Trim()
-    $manifest['winrust'] = [ordered]@{
-        upstream_url  = 'https://github.com/HuhDept/WinRust.git'
-        custom_origin = 'https://github.com/zx1417645584-afk/WinRust-custom.git'
-        branch        = $winrustBranch
-        commit_sha    = $winrustSha
-        license       = 'MIT OR Apache-2.0'
-        synced_at_utc = $nowUtc
+    # Preserve existing winrust upstream base metadata if present; initialize only when missing
+    if (-not $manifest.Contains('winrust')) {
+        $winrustBranch = (& git -C $RepoRoot rev-parse --abbrev-ref HEAD).Trim()
+        $winrustSha = (& git -C $RepoRoot rev-parse HEAD).Trim()
+        $manifest['winrust'] = [ordered]@{
+            upstream_url  = 'https://github.com/HuhDept/WinRust.git'
+            custom_origin = 'https://github.com/zx1417645584-afk/WinRust-custom.git'
+            branch        = $winrustBranch
+            commit_sha    = $winrustSha
+            license       = 'MIT OR Apache-2.0'
+            synced_at_utc = $nowUtc
+        }
     }
 
     foreach ($name in $Pillars) {
@@ -163,7 +165,7 @@ try {
 
     # Verify root Cargo workspace still parses cleanly
     Write-Host "[sync] Verifying Cargo workspace metadata..."
-    & cargo metadata --no-deps --manifest-path (Join-Path $RepoRoot 'Cargo.toml') | Out-Null
+    & cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $RepoRoot 'Cargo.toml') | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "cargo metadata failed after pillar sync!"
     }

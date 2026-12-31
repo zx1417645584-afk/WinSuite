@@ -68,11 +68,13 @@ fn compact_wing_width_caps_wide_banner_zones() {
     let metrics = test_metrics(1.25);
     let mut cfg = HostConfig::default();
     cfg.dock.enabled = false;
-    cfg.zones = vec![
-        make_zone("wide_left", 0, 0, 8, 4),
-        make_zone("narrow_left", 0, 5, 2, 3),
-        make_zone("wide_right", 14, 0, 10, 5),
-    ];
+    let mut wide_left = make_zone("wide_left", 0, 0, 8, 4);
+    wide_left.bento_wing = "left".to_string();
+    let mut narrow_left = make_zone("narrow_left", 0, 5, 2, 3);
+    narrow_left.bento_wing = "left".to_string();
+    let mut wide_right = make_zone("wide_right", 14, 0, 10, 5);
+    wide_right.bento_wing = "right".to_string();
+    cfg.zones = vec![wide_left, narrow_left, wide_right];
 
     let layouts = compute_compact_zone_layouts(&cfg.zones, &cfg, &metrics);
     assert_eq!(layouts.len(), 3);
@@ -547,18 +549,18 @@ fn golden_smart_auto_arranger_picks_shapes_view_modes_and_balances_wings() {
     // docs -> 4×2 Grid (Auto always resolves multi-row cards to Grid unless explicitly List)
     assert_eq!((find(0).spec.cols, find(0).spec.rows), (4, 2));
     assert_eq!(find(0).spec.view_mode, BentoViewMode::Grid);
-    // quick (3 items) -> 4×1 Icons strip
-    assert_eq!((find(1).spec.cols, find(1).spec.rows), (4, 1));
-    assert_eq!(find(1).spec.view_mode, BentoViewMode::Icons);
+    // quick (3 items) -> 4×2 Grid (minimum 2 outer rows prevents 4×1 header+label clipping)
+    assert_eq!((find(1).spec.cols, find(1).spec.rows), (4, 2));
+    assert_eq!(find(1).spec.view_mode, BentoViewMode::Grid);
     // work (7 items) -> 4×2 Grid
     assert_eq!((find(2).spec.cols, find(2).spec.rows), (4, 2));
     assert_eq!(find(2).spec.view_mode, BentoViewMode::Grid);
     // games (12 items) -> 4×3 Grid
     assert_eq!((find(3).spec.cols, find(3).spec.rows), (4, 3));
     assert_eq!(find(3).spec.view_mode, BentoViewMode::Grid);
-    // reports (4 items <= 4) -> 4×1 Icons strip under unified Auto arranger
-    assert_eq!((find(4).spec.cols, find(4).spec.rows), (4, 1));
-    assert_eq!(find(4).spec.view_mode, BentoViewMode::Icons);
+    // reports (4 items) -> 4×2 Grid (minimum 2 outer rows prevents 4×1 label truncation)
+    assert_eq!((find(4).spec.cols, find(4).spec.rows), (4, 2));
+    assert_eq!(find(4).spec.view_mode, BentoViewMode::Grid);
 
     let left_cells: i32 = placed
         .iter()
@@ -2898,4 +2900,182 @@ fn spatial_fold_interactive_helper_and_dedup_never_skip_settle_transition() {
         false,
         false
     ));
+}
+
+#[test]
+fn pass2_custom_card_avoids_calendar_and_system_obstacles_and_legacy_startcol_balances_wings() {
+    use crate::desktop_layout::{DesktopObstacle, RectF, SurfaceKind};
+
+    let metrics = test_metrics(1.0);
+    let mut cfg = HostConfig::default();
+    cfg.dock.enabled = false;
+    let grid = compute_bento_grid_metrics(&cfg, &metrics);
+
+    // 1. Pass 2 custom_position card directly overlapping Calendar widget must relocate cleanly
+    let cal_rect = RectF::new(
+        grid.right_origin_x as f32,
+        (grid.usable_top + 2 * (grid.cell_h + grid.gap_y)) as f32,
+        grid.wing_w as f32,
+        (grid.cell_h * 3 + grid.gap_y * 2) as f32,
+    );
+    let sys_rect = RectF::new(
+        grid.right_origin_x as f32,
+        grid.usable_top as f32,
+        grid.wing_w as f32,
+        grid.cell_h as f32,
+    );
+    let obstacles = vec![
+        DesktopObstacle {
+            id: "system:top_capsule".to_string(),
+            kind: SurfaceKind::SystemReserved,
+            rect: sys_rect,
+        },
+        DesktopObstacle {
+            id: "widget:calendar".to_string(),
+            kind: SurfaceKind::BuiltinWidget,
+            rect: cal_rect,
+        },
+    ];
+
+    let mut custom_clashing = make_zone("custom_right", 19, 2, 4, 2);
+    custom_clashing.custom_position = true;
+    custom_clashing.bento_wing = "right".to_string();
+    custom_clashing.bento_col = 0;
+    custom_clashing.bento_row = 2;
+    custom_clashing.bento_cols = 4;
+    custom_clashing.bento_rows = 2;
+
+    cfg.zones = vec![custom_clashing];
+    let (_, placed_custom) = compute_bento_layout_with_obstacles(
+        &cfg.zones,
+        &[],
+        None,
+        &cfg,
+        &metrics,
+        &obstacles,
+    );
+    assert_eq!(placed_custom.len(), 1);
+    let r = RectF::new(
+        placed_custom[0].layout.logical_x as f32,
+        placed_custom[0].layout.logical_y as f32,
+        placed_custom[0].layout.logical_w as f32,
+        placed_custom[0].layout.logical_h as f32,
+    );
+    assert!(
+        !r.intersects_with_gap(cal_rect, 4.0) && !r.intersects_with_gap(sys_rect, 2.0),
+        "Pass 2 custom card must not overlap Calendar or SystemReserved: {r:?}"
+    );
+
+    // 2. Five auto zones all carrying legacy StartCol=19/21 (empty bento_wing) with Calendar on
+    // right wing must balance onto Left & Right wings by actual free grid space (never cram right).
+    cfg.zones = vec![
+        make_zone("z1", 19, 0, 4, 2),
+        make_zone("z2", 21, 2, 4, 2),
+        make_zone("z3", 19, 4, 4, 2),
+        make_zone("z4", 21, 6, 4, 2),
+        make_zone("z5", 19, 8, 4, 2),
+    ];
+    let (_, placed_bal) = compute_bento_layout_with_obstacles(
+        &cfg.zones,
+        &[],
+        None,
+        &cfg,
+        &metrics,
+        &obstacles,
+    );
+    assert_eq!(placed_bal.len(), 5);
+    assert_pairwise_zero_overlap(&placed_bal, "legacy_startcol_balanced");
+    let left_cnt = placed_bal
+        .iter()
+        .filter(|p| p.spec.wing == ZoneWing::Left)
+        .count();
+    let right_cnt = placed_bal
+        .iter()
+        .filter(|p| p.spec.wing == ZoneWing::Right)
+        .count();
+    assert!(
+        left_cnt >= 2 && right_cnt >= 1,
+        "legacy StartCol=19/21 with right Calendar must balance onto left wing: left={left_cnt}, right={right_cnt}"
+    );
+    for p in &placed_bal {
+        assert!(
+            p.spec.rows >= 2,
+            "auto-arranged cards must stay >= 2 rows to prevent 4x1 label clipping: {:?}",
+            p.spec
+        );
+        let pr = RectF::new(
+            p.layout.logical_x as f32,
+            p.layout.logical_y as f32,
+            p.layout.logical_w as f32,
+            p.layout.logical_h as f32,
+        );
+        assert!(!pr.intersects_with_gap(cal_rect, 4.0));
+        assert!(!pr.intersects_with_gap(sys_rect, 2.0));
+    }
+
+    // 3. Tight 4x1 card (68px height with header) dynamically adapts icon/label metrics so text
+    // bottom stays strictly inside body_bottom without PushClip truncation.
+    let mut strip = CompactZoneLayout {
+        logical_x: grid.left_origin_x,
+        logical_y: grid.usable_top,
+        logical_w: grid.wing_w,
+        logical_h: 68,
+        header_h: 22,
+        compact_cols: 4,
+        cell_w: 68,
+        cell_h: 68,
+        wing: ZoneWing::Left,
+        card_kind: BentoCardKind::AutoGroup,
+        bento_col: 0,
+        bento_row: 0,
+        bento_cols: 4,
+        bento_rows: 1,
+        view_mode: BentoViewMode::Icons,
+    };
+    apply_card_inner_layout_metrics(&mut strip, true, 34, 10.0, 1.0, 1.0);
+    let (pad_x, body_top, body_bottom) = compute_card_body_bounds(&strip, 1.0, 1.0);
+    let body_w = strip.logical_w as f32 - pad_x * 2.0;
+    let body_h = body_bottom - body_top;
+    let gm = compute_card_icon_grid_layout(body_w, body_h, 34, 10.0, 1.0, 1.0, true);
+    let lbl_top = body_top + 3.0 + gm.icon_draw + 2.0;
+    let lbl_bottom = (body_top + gm.row_h - 2.0).max(lbl_top + gm.label_font_px * 1.2);
+    assert!(
+        lbl_bottom <= body_bottom + 0.01,
+        "4x1 strip label must not clip below body_bottom: lbl_bottom={lbl_bottom}, body_bottom={body_bottom}"
+    );
+}
+
+#[test]
+fn auto_adapt_layout_false_preserves_saved_positions_with_obstacle_safety() {
+    let metrics = test_metrics(1.0);
+    let mut cfg = HostConfig::default();
+    cfg.dock.enabled = false;
+    cfg.auto_adapt_layout = false;
+
+    // Saved zone in center column with 3 rows and only 2 items: with auto_adapt_layout=false,
+    // it must NOT be auto-resized to 4x2 or forcibly moved to an outer wing.
+    let saved_center = make_zone("saved_center", 10, 3, 4, 3);
+    cfg.zones = vec![saved_center];
+
+    let mut stats = HashMap::new();
+    stats.insert(
+        "saved_center".to_string(),
+        ZoneContentStats {
+            item_count: 2,
+            non_app_count: 0,
+        },
+    );
+
+    let (_, placed) = compute_bento_layout_with_obstacles(
+        &cfg.zones,
+        &[],
+        Some(&stats),
+        &cfg,
+        &metrics,
+        &[],
+    );
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].spec.wing, ZoneWing::Free);
+    assert_eq!((placed[0].spec.col, placed[0].spec.row), (10, 3));
+    assert_eq!((placed[0].spec.cols, placed[0].spec.rows), (4, 3));
 }

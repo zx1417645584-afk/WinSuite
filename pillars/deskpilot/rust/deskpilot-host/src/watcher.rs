@@ -223,6 +223,83 @@ fn archive_loose_files(
     }
 }
 
+/// Summary produced by an explicit user-triggered manual desktop organize pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ManualOrganizeReport {
+    pub scanned_files: usize,
+    pub scanned_folders: usize,
+    pub archived_files: usize,
+    pub archived_names: Vec<String>,
+}
+
+fn is_archive_category_folder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.starts_with('【') && trimmed.ends_with('】')
+}
+
+/// Synchronously scans loose desktop files AND folders inside `user_desktop` (ignoring `AutoWatch.Enabled`),
+/// archiving eligible loose data files into DeskPilot category folders while preserving pinned/overridden
+/// items and user project folders (which are subsequently arranged into zones by `arrange_icons_into_zones`).
+pub fn organize_desktop_dir_manual<F>(user_desktop: &Path, skip_archive: F) -> ManualOrganizeReport
+where
+    F: Fn(&str) -> bool,
+{
+    let mut report = ManualOrganizeReport::default();
+    let Ok(entries) = fs::read_dir(user_desktop) else {
+        return report;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let full_str = p.to_string_lossy().into_owned();
+        if should_ignore_path(&full_str) {
+            continue;
+        }
+        let Some(fname_os) = p.file_name() else {
+            continue;
+        };
+        let fname = fname_os.to_string_lossy().into_owned();
+        if p.is_dir() {
+            if !is_archive_category_folder_name(&fname) {
+                report.scanned_folders += 1;
+            }
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        report.scanned_files += 1;
+        if skip_archive(&full_str)
+            || !is_loose_candidate_path(&full_str)
+            || !is_file_exclusively_readable(&full_str)
+        {
+            continue;
+        }
+        let folder_name = loose_file_target_folder(&full_str);
+        let folder_dir = user_desktop.join(folder_name);
+        if !folder_dir.is_dir() && fs::create_dir_all(&folder_dir).is_err() {
+            continue;
+        }
+        let dest = unique_dest_path(&folder_dir, &fname);
+        if fs::rename(&p, &dest).is_ok() {
+            report.archived_files += 1;
+            report.archived_names.push(fname);
+        }
+    }
+    report
+}
+
+/// Runs a manual one-shot loose-file collection pass on the active User Desktop directory.
+pub fn run_manual_desktop_organize<F>(skip_archive: F) -> ManualOrganizeReport
+where
+    F: Fn(&str) -> bool,
+{
+    let (user_opt, _) = resolve_desktop_dirs();
+    match user_opt {
+        Some(user_dir) => organize_desktop_dir_manual(&user_dir, skip_archive),
+        None => ManualOrganizeReport::default(),
+    }
+}
+
 pub fn normalize_path(p: &str) -> String {
     p.trim().trim_end_matches('\\').to_ascii_lowercase()
 }
@@ -502,8 +579,10 @@ pub struct AutoWatcherHandle {
     wake_event: usize,
     threads: Vec<JoinHandle<()>>,
     state: Arc<Mutex<WatcherStateMachine>>,
+    #[allow(dead_code)]
     user_dir: PathBuf,
     enabled: bool,
+    #[allow(dead_code)]
     auto_folder_loose: bool,
     cooldown_secs: i32,
 }
@@ -743,6 +822,7 @@ impl AutoWatcherHandle {
         self.stop_inner();
     }
 
+    #[allow(dead_code)]
     pub fn trigger_check_now(&self) {
         if !self.enabled {
             if let Ok(mut guard) = self.state.lock() {
@@ -781,6 +861,18 @@ impl AutoWatcherHandle {
             }
             if woke && self.wake_event != 0 {
                 unsafe { SetEvent(self.wake_event as HANDLE) };
+            }
+        }
+    }
+
+    /// Records manually archived filenames into the Anti-Tug-of-War DND table so pulling
+    /// a file back onto the Desktop still gets the 30-minute grace period.
+    pub fn record_manual_archive(&self, archived_names: &[String]) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.user_pulled_back_until.clear();
+            let now = Instant::now();
+            for name in archived_names {
+                guard.mark_recently_archived(name, now);
             }
         }
     }
@@ -1092,6 +1184,39 @@ mod tests {
         );
 
         handle.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manual_desktop_organize_archives_loose_files_counts_folders_and_respects_skip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "dp_watcher_manual_org_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("MyProject")).unwrap();
+        fs::create_dir_all(tmp.join("【文档与表格】")).unwrap();
+
+        let f_pdf = tmp.join("spec.pdf");
+        let f_pinned = tmp.join("pinned.png");
+        let f_lnk = tmp.join("Code.lnk");
+        fs::write(&f_pdf, b"pdf").unwrap();
+        fs::write(&f_pinned, b"png").unwrap();
+        fs::write(&f_lnk, b"lnk").unwrap();
+
+        let pinned_norm = normalize_path(&f_pinned.to_string_lossy());
+        let rep = organize_desktop_dir_manual(&tmp, |p| normalize_path(p) == pinned_norm);
+
+        assert_eq!(rep.scanned_folders, 1);
+        assert_eq!(rep.scanned_files, 3);
+        assert_eq!(rep.archived_files, 1);
+        assert_eq!(rep.archived_names, vec!["spec.pdf".to_string()]);
+        assert!(!f_pdf.exists());
+        assert!(tmp.join("【文档与表格】").join("spec.pdf").exists());
+        assert!(f_pinned.exists(), "pinned loose file must not be archived");
+        assert!(f_lnk.exists(), "shortcut must remain on desktop for zone arrange");
+        assert!(tmp.join("MyProject").is_dir(), "user folder must stay intact for zone arrange");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

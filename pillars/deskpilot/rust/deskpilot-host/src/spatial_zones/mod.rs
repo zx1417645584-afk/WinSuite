@@ -14,6 +14,7 @@
 mod bento_grid;
 mod drag_ghost;
 mod interact;
+pub mod pager;
 mod render;
 mod reversibility;
 mod scan;
@@ -56,6 +57,7 @@ use crate::desktop_layout::{
 };
 use crate::glass::NativeGlassLib;
 
+pub use pager::{DesktopPagerManager, WM_HOST_PAGE_SWITCH};
 pub use reversibility::{NativeIconAction, NativeIconReversibilityState};
 #[allow(unused_imports)]
 pub use bento_grid::{
@@ -94,6 +96,7 @@ use types::{
 };
 
 static BENTO_EDIT_MODE: AtomicBool = AtomicBool::new(false);
+static SPATIAL_OVERLAYS_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
     static ACTIVE_SPATIAL_ZONES: RefCell<Vec<SpatialZoneInstance>> = const { RefCell::new(Vec::new()) };
@@ -210,6 +213,7 @@ pub(crate) struct SpatialZoneInstance {
     pub(crate) last_radius: f32,
     pub(crate) sync_sig: u64,
     pub(crate) visible: bool,
+    pub(crate) page_index: u8,
     #[allow(dead_code)]
     pub docked_edges: DockedEdges,
 }
@@ -1003,16 +1007,22 @@ impl SpatialZoneManager {
             );
         }
 
+        let overlays_visible = SPATIAL_OVERLAYS_VISIBLE.load(Ordering::Acquire);
+        let pages_enabled = pager::DesktopPagerManager::is_enabled();
+        let active_page = pager::DesktopPagerManager::active_page();
         let mut zone_obs = Vec::new();
         let mut tile_obs = Vec::new();
-        let mut any_visible = false;
+        let mut has_any_zones = false;
 
         ACTIVE_SPATIAL_ZONES.with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else {
                 return;
             };
+            has_any_zones = !guard.is_empty();
             let mut pending_moves: Vec<(HWND, i32, i32, i32, i32)> =
                 Vec::with_capacity(guard.len());
+            let mut pending_vis: Vec<(HWND, bool)> = Vec::new();
+            let mut page_placed_obs: HashMap<u8, Vec<DesktopObstacle>> = HashMap::new();
 
             for z in guard.iter_mut() {
                 z.visual = vis;
@@ -1020,6 +1030,26 @@ impl SpatialZoneManager {
                 z.sync_sig = 0;
                 if need_backdrop_invalidate {
                     z.last_sig = 0;
+                }
+                if need_grid_relayout || need_pad_recalc || need_context_sync {
+                    z.fold_matrix_applied = false;
+                }
+                if !vis.fold_cfg.enabled {
+                    z.disarm_fold_anim_timer();
+                }
+
+                let target_vis = pager::effective_card_visibility(
+                    overlays_visible,
+                    z.page_index,
+                    active_page,
+                    false,
+                    pages_enabled,
+                );
+                if z.visible != target_vis {
+                    z.visible = target_vis;
+                    if !z.hwnd.is_null() {
+                        pending_vis.push((z.hwnd, target_vis));
+                    }
                 }
 
                 if need_grid_relayout && !z.dragging && !z.resizing {
@@ -1032,12 +1062,19 @@ impl SpatialZoneManager {
                     let is_free_card = z.zone.free_x.is_some() && z.zone.free_y.is_some();
                     if !is_free_card {
                         let is_tile = z.layout.card_kind == BentoCardKind::SingleTile;
+                        let max_r = z.grid_metrics.max_rows.max(1);
+                        let clamped_rows = if is_tile {
+                            1
+                        } else {
+                            z.layout.bento_rows.max(1).min(max_r)
+                        };
+                        let clamped_row = z.layout.bento_row.clamp(0, (max_r - clamped_rows).max(0));
                         let spec = BentoBoxSpec {
                             wing: z.layout.wing,
                             col: z.layout.bento_col,
-                            row: z.layout.bento_row,
+                            row: clamped_row,
                             cols: if is_tile { 1 } else { z.layout.bento_cols.max(1) },
-                            rows: if is_tile { 1 } else { z.layout.bento_rows.max(1) },
+                            rows: clamped_rows,
                             view_mode: z.layout.view_mode,
                         };
                         z.layout = build_compact_layout_from_spec(
@@ -1046,7 +1083,8 @@ impl SpatialZoneManager {
                             &z.grid_metrics,
                         );
                     }
-                    // Defensively clamp card outer bounds to desktop work area.
+                    // Defensively clamp card outer bounds to desktop work area and resolve any
+                    // overlap against external obstacles or earlier same-page cards.
                     let work_left = z.metrics.work_left;
                     let work_top = z.metrics.work_top;
                     let work_right = work_left + z.metrics.work_w.max(1);
@@ -1061,6 +1099,65 @@ impl SpatialZoneManager {
                         .layout
                         .logical_y
                         .clamp(work_top, (work_bottom - z.layout.logical_h).max(work_top));
+
+                    let page_obs = page_placed_obs.entry(z.page_index).or_insert_with(|| {
+                        desktop_layout::snapshot_obstacles_for_page(None, z.page_index)
+                            .into_iter()
+                            .filter(|o| {
+                                matches!(
+                                    o.kind,
+                                    SurfaceKind::SystemReserved
+                                        | SurfaceKind::BuiltinWidget
+                                        | SurfaceKind::CustomWidget
+                                )
+                            })
+                            .collect()
+                    });
+                    let work_area = RectF::new(
+                        work_left as f32,
+                        work_top as f32,
+                        z.metrics.work_w.max(1) as f32,
+                        z.metrics.work_h.max(1) as f32,
+                    );
+                    let surface_grid = desktop_layout::DesktopSurfaceGrid::from_work_area(
+                        work_area,
+                        z.dpi_x(),
+                        z.dpi_y(),
+                        vis.bento_magnetic_gap_px as f32,
+                        z.dock_reserved_bottom_px.max(0) as f32,
+                    );
+                    let safe = surface_grid.safe_work_area();
+                    let avg_dpi = 0.5 * (z.dpi_x() + z.dpi_y());
+                    let tight_gap = surface_grid.gap_x.min(surface_grid.gap_y).max(4.0 * avg_dpi);
+                    let cand_rect = RectF::new(
+                        z.layout.logical_x as f32,
+                        z.layout.logical_y as f32,
+                        z.layout.logical_w as f32,
+                        z.layout.logical_h as f32,
+                    );
+                    let resolved = desktop_layout::resolve_non_overlapping_rect_tight(
+                        cand_rect,
+                        page_obs,
+                        safe,
+                        tight_gap,
+                    );
+                    z.layout.logical_x = resolved.x.round() as i32;
+                    z.layout.logical_y = resolved.y.round() as i32;
+                    let is_tile = z.layout.card_kind == BentoCardKind::SingleTile;
+                    page_obs.push(DesktopObstacle {
+                        id: z.obstacle_id(),
+                        kind: if is_tile {
+                            SurfaceKind::SingleTile
+                        } else {
+                            SurfaceKind::SpatialZone
+                        },
+                        rect: RectF::new(
+                            z.layout.logical_x as f32,
+                            z.layout.logical_y as f32,
+                            z.layout.logical_w as f32,
+                            z.layout.logical_h as f32,
+                        ),
+                    });
 
                     z.refresh_inner_layout_in_place();
                     let (pad_x, pad_y) = compute_zone_fold_padding(
@@ -1098,6 +1195,7 @@ impl SpatialZoneManager {
                     if (pad_x, pad_y) != (z.fold_pad_x, z.fold_pad_y) {
                         z.fold_pad_x = pad_x;
                         z.fold_pad_y = pad_y;
+                        z.last_sig = 0;
                         if !z.hwnd.is_null() {
                             pending_moves.push((
                                 z.hwnd,
@@ -1112,8 +1210,7 @@ impl SpatialZoneManager {
                     z.refresh_inner_layout_in_place();
                 }
 
-                if need_grid_relayout && z.visible {
-                    any_visible = true;
+                if need_grid_relayout || need_pad_recalc {
                     let is_tile = z.layout.card_kind == BentoCardKind::SingleTile;
                     let obs = DesktopObstacle {
                         id: z.obstacle_id(),
@@ -1130,9 +1227,9 @@ impl SpatialZoneManager {
                         ),
                     };
                     if is_tile {
-                        tile_obs.push(obs);
+                        tile_obs.push((obs, Some(z.page_index)));
                     } else {
-                        zone_obs.push(obs);
+                        zone_obs.push((obs, Some(z.page_index)));
                     }
                 }
             }
@@ -1152,7 +1249,7 @@ impl SpatialZoneManager {
                                 wy,
                                 ww,
                                 wh,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
                             )
                         };
                         if next.is_null() {
@@ -1178,10 +1275,16 @@ impl SpatialZoneManager {
                                 wy,
                                 ww,
                                 wh,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
                             );
                         }
                     }
+                }
+            }
+
+            for &(hwnd, show) in &pending_vis {
+                unsafe {
+                    ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 }
             }
 
@@ -1192,9 +1295,9 @@ impl SpatialZoneManager {
             }
         });
 
-        if need_grid_relayout && any_visible {
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SpatialZone, zone_obs);
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SingleTile, tile_obs);
+        if (need_grid_relayout || need_pad_recalc) && overlays_visible && has_any_zones {
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SpatialZone, zone_obs);
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SingleTile, tile_obs);
         }
     }
 
@@ -1260,74 +1363,129 @@ impl SpatialZoneManager {
         let icon_px = crate::desktop_snapshot::preferred_desktop_icon_extract_px(dpi_x);
         let scan_res = scan::get_or_refresh_desktop_items(cfg, &active_zone_ids, icon_px);
 
-        let (grid, placed) = compute_bento_layout(
-            &cfg.zones,
-            &cfg.pinned_single_tiles,
-            Some(&scan_res.zone_stats),
-            cfg,
-            metrics,
-        );
-        if placed.is_empty() {
-            Self::destroy();
-            return 0;
-        }
+        SPATIAL_OVERLAYS_VISIBLE.store(visible, Ordering::Release);
+        let pages_enabled = cfg.desktop_pages.enabled;
+        let page_count = cfg.desktop_pages.clamped_page_count();
+        let active_page = cfg.desktop_pages.clamped_active_page();
+        desktop_layout::set_active_obstacle_page(active_page);
 
-        let mut cards: Vec<BentoResolvedCard> = Vec::with_capacity(placed.len());
-        for p in placed {
-            match p.source {
-                BentoCardSource::Zone(zone_idx) => {
-                    let zcfg = &cfg.zones[zone_idx];
-                    let key = zcfg.id.to_ascii_lowercase();
-                    let items = scan_res.by_zone.get(&key).cloned().unwrap_or_default();
-                    cards.push(BentoResolvedCard {
-                        key,
-                        source: p.source,
-                        zone: zcfg.clone(),
-                        icon_size_override: zcfg.bento_icon_size,
-                        layout: p.layout,
-                        items,
-                    });
-                }
-                BentoCardSource::SingleTile(tile_idx) => {
-                    let tile = &cfg.pinned_single_tiles[tile_idx];
-                    let tile_id = tile.id.to_ascii_lowercase();
-                    let key = format!("tile::{tile_id}");
-                    let item = scan_res.by_tile.get(&tile_id).cloned();
-                    let label = item
-                        .as_ref()
-                        .map(|it| it.label.clone())
-                        .unwrap_or_else(|| tile.custom_label.clone());
-                    let accent = if tile.accent.trim().is_empty() {
-                        "#38BDF8".to_string()
+        let grid = compute_bento_grid_metrics(cfg, metrics);
+        let mut cards: Vec<BentoResolvedCard> =
+            Vec::with_capacity(cfg.zones.len() + cfg.pinned_single_tiles.len());
+
+        let page_iter_count = if pages_enabled { page_count } else { 1 };
+        for page_idx in 0..page_iter_count {
+            let page_zones: Vec<ZoneConfig> = cfg
+                .zones
+                .iter()
+                .filter(|z| {
+                    let zp = if pages_enabled {
+                        cfg.desktop_pages.zone_page(&z.id)
                     } else {
-                        tile.accent.clone()
+                        0
                     };
-                    let synth_zone = ZoneConfig {
-                        id: tile.id.clone(),
-                        name: label,
-                        accent_hex: accent,
-                        bento_wing: tile.wing.clone(),
-                        bento_col: p.spec.col,
-                        bento_row: p.spec.row,
-                        bento_cols: 1,
-                        bento_rows: 1,
-                        bento_view_mode: "icons".to_string(),
-                        bento_group_kind: "single_tile".to_string(),
-                        bento_icon_size: tile.icon_size,
-                        free_x: tile.free_x,
-                        free_y: tile.free_y,
-                        ..Default::default()
+                    zp == page_idx
+                })
+                .cloned()
+                .collect();
+            let page_tiles: Vec<crate::config::PinnedSingleTileConfig> = cfg
+                .pinned_single_tiles
+                .iter()
+                .filter(|t| {
+                    let tp = if pages_enabled {
+                        cfg.desktop_pages.tile_page(&t.id)
+                    } else {
+                        0
                     };
-                    cards.push(BentoResolvedCard {
-                        key,
-                        source: p.source,
-                        zone: synth_zone,
-                        icon_size_override: tile.icon_size,
-                        layout: p.layout,
-                        items: item.into_iter().collect(),
-                    });
+                    tp == page_idx
+                })
+                .cloned()
+                .collect();
+            if page_zones.is_empty() && page_tiles.is_empty() {
+                continue;
+            }
+            let page_ext_obs: Vec<DesktopObstacle> =
+                desktop_layout::snapshot_obstacles_for_page(None, page_idx)
+                    .into_iter()
+                    .filter(|o| {
+                        matches!(
+                            o.kind,
+                            SurfaceKind::SystemReserved
+                                | SurfaceKind::BuiltinWidget
+                                | SurfaceKind::CustomWidget
+                        )
+                    })
+                    .collect();
+            let (_, placed) = compute_bento_layout_with_obstacles(
+                &page_zones,
+                &page_tiles,
+                Some(&scan_res.zone_stats),
+                cfg,
+                metrics,
+                &page_ext_obs,
+            );
+            for p in placed {
+                match p.source {
+                    BentoCardSource::Zone(zone_idx) => {
+                        let zcfg = &page_zones[zone_idx];
+                        let key = zcfg.id.to_ascii_lowercase();
+                        let items = scan_res.by_zone.get(&key).cloned().unwrap_or_default();
+                        cards.push(BentoResolvedCard {
+                            key,
+                            source: p.source,
+                            zone: zcfg.clone(),
+                            icon_size_override: zcfg.bento_icon_size,
+                            layout: p.layout,
+                            items,
+                            page_index: page_idx,
+                        });
+                    }
+                    BentoCardSource::SingleTile(tile_idx) => {
+                        let tile = &page_tiles[tile_idx];
+                        let tile_id = tile.id.to_ascii_lowercase();
+                        let key = format!("tile::{tile_id}");
+                        let item = scan_res.by_tile.get(&tile_id).cloned();
+                        let label = item
+                            .as_ref()
+                            .map(|it| it.label.clone())
+                            .unwrap_or_else(|| tile.custom_label.clone());
+                        let accent = if tile.accent.trim().is_empty() {
+                            "#38BDF8".to_string()
+                        } else {
+                            tile.accent.clone()
+                        };
+                        let synth_zone = ZoneConfig {
+                            id: tile.id.clone(),
+                            name: label,
+                            accent_hex: accent,
+                            bento_wing: tile.wing.clone(),
+                            bento_col: p.spec.col,
+                            bento_row: p.spec.row,
+                            bento_cols: 1,
+                            bento_rows: 1,
+                            bento_view_mode: "icons".to_string(),
+                            bento_group_kind: "single_tile".to_string(),
+                            bento_icon_size: tile.icon_size,
+                            free_x: tile.free_x,
+                            free_y: tile.free_y,
+                            ..Default::default()
+                        };
+                        cards.push(BentoResolvedCard {
+                            key,
+                            source: p.source,
+                            zone: synth_zone,
+                            icon_size_override: tile.icon_size,
+                            layout: p.layout,
+                            items: item.into_iter().collect(),
+                            page_index: page_idx,
+                        });
+                    }
                 }
             }
+        }
+        if cards.is_empty() {
+            Self::destroy();
+            return 0;
         }
 
         if visible {
@@ -1350,16 +1508,16 @@ impl SpatialZoneManager {
                     ),
                 };
                 if is_tile {
-                    tile_obs.push(obs);
+                    tile_obs.push((obs, Some(card.page_index)));
                 } else {
-                    zone_obs.push(obs);
+                    zone_obs.push((obs, Some(card.page_index)));
                 }
             }
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SpatialZone, zone_obs);
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SingleTile, tile_obs);
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SpatialZone, zone_obs);
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SingleTile, tile_obs);
         } else {
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SpatialZone, Vec::new());
-            desktop_layout::replace_kind_obstacles(SurfaceKind::SingleTile, Vec::new());
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SpatialZone, Vec::new());
+            desktop_layout::replace_kind_obstacles_with_pages(SurfaceKind::SingleTile, Vec::new());
             desktop_layout::hide_magnetic_seams();
         }
 
@@ -1416,8 +1574,15 @@ impl SpatialZoneManager {
                 let surf_w = layout.logical_w + pad_x * 2;
                 let surf_h = layout.logical_h + pad_y * 2;
 
+                let card_visible = pager::effective_card_visibility(
+                    visible,
+                    card.page_index,
+                    active_page,
+                    false,
+                    pages_enabled,
+                );
                 let obs_id = spatial_obstacle_id(&card.key);
-                let docked_edges = if visible {
+                let docked_edges = if card_visible {
                     desktop_layout::compute_docked_edges_for(
                         &obs_id,
                         RectF::new(
@@ -1482,7 +1647,8 @@ impl SpatialZoneManager {
                         docked_edges.top,
                         docked_edges.bottom,
                         item_sig,
-                        visible,
+                        card_visible,
+                        card.page_index,
                     ),
                 ));
 
@@ -1498,7 +1664,7 @@ impl SpatialZoneManager {
                         inst.layout.logical_h + inst.fold_pad_y * 2,
                     );
                     let rect_changed = prev_surf != (surf_x, surf_y, surf_w, surf_h);
-                    let vis_changed = inst.visible != visible;
+                    let vis_changed = inst.visible != card_visible;
                     let backdrop_style_changed = inst.zone_frame_style != cfg.zone_frame_style
                         || inst.enable_wallpaper_refraction != enable_refraction;
                     inst.zone = card.zone;
@@ -1517,7 +1683,8 @@ impl SpatialZoneManager {
                     inst.fold_pad_x = pad_x;
                     inst.fold_pad_y = pad_y;
                     inst.sync_sig = sig;
-                    inst.visible = visible;
+                    inst.visible = card_visible;
+                    inst.page_index = card.page_index;
                     inst.docked_edges = docked_edges;
                     if backdrop_style_changed {
                         inst.last_sig = 0;
@@ -1529,8 +1696,8 @@ impl SpatialZoneManager {
                         inst.selected_item = None;
                     }
 
-                    if rect_changed || (vis_changed && visible) {
-                        let (anchor, flags) = if vis_changed && visible {
+                    if rect_changed || (vis_changed && card_visible) {
+                        let (anchor, flags) = if vis_changed && card_visible {
                             (
                                 resolve_above_desktop_anchor(inst.hwnd),
                                 SWP_NOACTIVATE | SWP_NOREDRAW,
@@ -1551,7 +1718,7 @@ impl SpatialZoneManager {
                             flags,
                         );
                     }
-                    if !visible {
+                    if !card_visible {
                         inst.dragging = false;
                         inst.drag_moved = false;
                         inst.resizing = false;
@@ -1569,11 +1736,13 @@ impl SpatialZoneManager {
                         inst.set_canvas_drag_active(false);
                         inst.set_smooth_active(false);
                     }
-                    inst.present_glass();
+                    if card_visible {
+                        inst.present_glass();
+                    }
                     if vis_changed {
                         ShowWindow(
                             inst.hwnd,
-                            if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                            if card_visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
                         );
                     }
                     next_active.push(inst);
@@ -1664,11 +1833,14 @@ impl SpatialZoneManager {
                     last_h: 0,
                     last_radius: 0.0,
                     sync_sig: sig,
-                    visible,
+                    visible: card_visible,
+                    page_index: card.page_index,
                     docked_edges,
                 };
 
-                inst.present_glass();
+                if card_visible {
+                    inst.present_glass();
+                }
                 let anchor = resolve_above_desktop_anchor(hwnd);
                 SetWindowPos(
                     hwnd,
@@ -1679,7 +1851,10 @@ impl SpatialZoneManager {
                     surf_h,
                     SWP_NOACTIVATE,
                 );
-                ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                ShowWindow(
+                    hwnd,
+                    if card_visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                );
                 next_active.push(inst);
             }
         }
@@ -1696,21 +1871,85 @@ impl SpatialZoneManager {
         count
     }
 
-    /// Shows or hides all active 3D icon zone windows (used by QuickHide).
+    /// Shows or hides ONLY the currently active page's 3D icon zone windows (used by QuickHide).
+    /// Off-page HWNDs remain hidden on unhide and stay registered in `ACTIVE_SPATIAL_ZONES`.
     pub fn set_all_visible(visible: bool) {
-        if !visible {
+        let pages_enabled = pager::DesktopPagerManager::is_enabled();
+        let active_page = pager::DesktopPagerManager::active_page();
+        Self::apply_active_page_visibility(active_page, pages_enabled, visible);
+    }
+
+    /// Collects HWNDs & home surface positions for all spatial cards assigned to `page` for GPU slide.
+    pub(crate) fn collect_page_slide_handles(page: u8) -> Vec<pager::SlideSurfaceHandle> {
+        ACTIVE_SPATIAL_ZONES.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .map(|guard| {
+                    guard
+                        .iter()
+                        .filter(|z| z.page_index == page && !z.hwnd.is_null())
+                        .map(|z| pager::SlideSurfaceHandle {
+                            hwnd: z.hwnd,
+                            home_x: z.layout.logical_x - z.fold_pad_x,
+                            home_y: z.layout.logical_y - z.fold_pad_y,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Ensures all spatial cards on `page` have fresh glass frames before sliding into view.
+    pub(crate) fn prepare_page_for_reveal(page: u8) {
+        ACTIVE_SPATIAL_ZONES.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                for z in guard.iter_mut() {
+                    if z.page_index == page && !z.hwnd.is_null() {
+                        let sig = z
+                            .glass
+                            .as_ref()
+                            .map(|g| z.current_backdrop_sig(g))
+                            .unwrap_or(0);
+                        if z.backdrop_buf.is_empty()
+                            || sig != z.last_sig
+                            || z.last_fold_interactive
+                        {
+                            z.present_glass();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Applies exact visibility for `(active_page, pages_enabled, overlays_visible)` across all
+    /// `ACTIVE_SPATIAL_ZONES` entries without removing any off-page zone from the registry.
+    pub(crate) fn apply_active_page_visibility(
+        active_page: u8,
+        pages_enabled: bool,
+        overlays_visible: bool,
+    ) {
+        SPATIAL_OVERLAYS_VISIBLE.store(overlays_visible, Ordering::Release);
+        if !overlays_visible {
             drag_ghost::hide();
             desktop_layout::hide_magnetic_seams();
             Self::set_active_drop_target(0, DropTargetHalo::None);
         }
-        let hwnds: Vec<HWND> = ACTIVE_SPATIAL_ZONES.with(|cell| {
+        let actions: Vec<(HWND, bool)> = ACTIVE_SPATIAL_ZONES.with(|cell| {
             cell.try_borrow_mut()
                 .ok()
                 .map(|mut guard| {
                     let mut out = Vec::with_capacity(guard.len());
                     for z in guard.iter_mut() {
-                        z.visible = visible;
-                        if !visible {
+                        let target_vis = pager::effective_card_visibility(
+                            overlays_visible,
+                            z.page_index,
+                            active_page,
+                            false,
+                            pages_enabled,
+                        );
+                        z.visible = target_vis;
+                        if !target_vis {
                             z.dragging = false;
                             z.drag_moved = false;
                             z.resizing = false;
@@ -1725,6 +1964,7 @@ impl SpatialZoneManager {
                             z.disarm_drag_settle_timer();
                             z.disarm_fold_anim_timer();
                             z.disarm_scroll_hide_timer();
+                            z.set_canvas_drag_active(false);
                             z.set_smooth_active(false);
                         } else if !z.hwnd.is_null() {
                             let sig = z
@@ -1740,19 +1980,19 @@ impl SpatialZoneManager {
                             }
                         }
                         if !z.hwnd.is_null() {
-                            out.push(z.hwnd);
+                            out.push((z.hwnd, target_vis));
                         }
                     }
                     out
                 })
                 .unwrap_or_default()
         });
-        for hwnd in hwnds {
-            if visible {
+        for (hwnd, show) in actions {
+            if show {
                 ensure_window_above_desktop(hwnd);
             }
             unsafe {
-                ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
         }
     }

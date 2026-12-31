@@ -849,6 +849,15 @@ pub fn build_console_host_refresh_payload(tab_or_reason: &str) -> String {
     }
 }
 
+/// Returns whether a refresh reason affects desktop-surface obstacle layout (so Tab 0 `ZonesMap`
+/// should also refresh its `DesktopLayoutSnapshot` alongside the feature's own tab).
+fn reason_affects_desktop_layout(tab_or_reason: &str) -> bool {
+    matches!(
+        tab_or_reason.trim().to_ascii_lowercase().as_str(),
+        "beauty" | "dock" | "topbar" | "widgets" | "widget" | "island" | "organizer" | "4"
+    )
+}
+
 /// Non-blocking reverse notification to `DeskPilot_ConsoleIpc_<User>_Host`:
 /// whenever the Rust host modifies `config.json` (auto-archive, zone/dock/widget drag,
 /// wallpaper/translate update), this notifies an open `--console-host` to reload config
@@ -856,8 +865,20 @@ pub fn build_console_host_refresh_payload(tab_or_reason: &str) -> String {
 pub fn notify_console_host_refresh(tab_or_reason: &str) {
     let pipe = get_console_child_pipe_name();
     let payload = build_console_host_refresh_payload(tab_or_reason);
+    let zones_payload = if reason_affects_desktop_layout(tab_or_reason) {
+        let reason = tab_or_reason.trim();
+        Some(format!(
+            "{{\"Command\":\"RefreshTab\",\"TabIndex\":0,\"Action\":\"{}\"}}\n",
+            escape_json(if reason.is_empty() { "layout" } else { reason })
+        ))
+    } else {
+        None
+    };
     thread::spawn(move || {
         let _ = send_pipe_json(&pipe, &payload, 100);
+        if let Some(zp) = zones_payload {
+            let _ = send_pipe_json(&pipe, &zp, 100);
+        }
     });
 }
 
@@ -1329,6 +1350,16 @@ mod tests {
         let r_tab10 = build_console_host_refresh_payload("10");
         assert!(r_tab10.contains("\"Command\":\"RefreshTab\""));
         assert!(r_tab10.contains("\"TabIndex\":10"));
+
+        for reason in ["beauty", "dock", "topbar", "widgets", "widget", "island", "organizer", "4"] {
+            assert!(
+                reason_affects_desktop_layout(reason),
+                "expected {reason} to also refresh ZonesMap Tab 0"
+            );
+        }
+        for reason in ["zones", "wallpaper", "translate", "0", "7"] {
+            assert!(!reason_affects_desktop_layout(reason));
+        }
     }
 
     #[test]

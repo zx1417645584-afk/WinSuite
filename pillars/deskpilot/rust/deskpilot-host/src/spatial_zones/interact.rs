@@ -56,7 +56,8 @@ use super::types::{
     CTX_GLOBAL_ICON_46, CTX_GLOBAL_SHOW_HEADERS, CTX_ITEM_DELETE, CTX_ITEM_NATIVE_MENU,
     CTX_ITEM_OPEN, CTX_ITEM_PROPERTIES, CTX_ITEM_REFRESH, CTX_ITEM_REVEAL, CTX_ITEM_TEAR_OFF,
     CTX_MORPH_1X4, CTX_MORPH_2X2, CTX_MORPH_4X1, CTX_MORPH_4X2_LIST, CTX_MORPH_4X3_GRID,
-    CTX_MORPH_AUTO_RESET, CTX_OPEN_VISUAL_TUNER, CTX_TILE_UNPIN, CTX_TOGGLE_BENTO_EDIT,
+    CTX_MORPH_AUTO_RESET, CTX_MOVE_TO_PAGE_BASE, CTX_OPEN_VISUAL_TUNER, CTX_TILE_UNPIN,
+    CTX_TOGGLE_BENTO_EDIT,
     CTX_ZONE_REFRESH, CTX_ZONE_SETTINGS, DropTargetHalo, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MK_CONTROL_MASK,
     MK_SHIFT_MASK, ResizeEdge, SC_MINIMIZE, SPATIAL_ZONE_DRAG_SETTLE_MS,
@@ -1258,6 +1259,10 @@ struct ContextMenuVisualState {
     card_header_mode: String,
     global_show_headers: bool,
     card_corner_radius: i32,
+    pages_enabled: bool,
+    page_count: u8,
+    current_page: u8,
+    page_names: Vec<String>,
 }
 
 fn build_edit_mode_menu_item() -> GlassMenuItem {
@@ -1397,6 +1402,30 @@ fn append_appearance_menu_items(items: &mut Vec<GlassMenuItem>, vis: &ContextMen
         "全局显示卡片标题栏",
         vis.global_show_headers,
     ));
+
+    if vis.pages_enabled && vis.page_count > 1 {
+        let count = vis.page_count.min(super::pager::MAX_DESKTOP_PAGES);
+        let page_items: Vec<GlassMenuItem> = (0..count)
+            .map(|p| {
+                let name = vis
+                    .page_names
+                    .get(p as usize)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let label = if name.is_empty() {
+                    format!("移至第 {} 页", p + 1)
+                } else {
+                    format!("移至第 {} 页 · {name}", p + 1)
+                };
+                GlassMenuItem::action_checked(
+                    CTX_MOVE_TO_PAGE_BASE + p as u32,
+                    label,
+                    p == vis.current_page,
+                )
+            })
+            .collect();
+        items.push(GlassMenuItem::submenu("桌面分页", page_items));
+    }
 }
 
 fn build_spatial_zone_menu_items(
@@ -2624,7 +2653,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                     z.zone.bento_cols = z.layout.bento_cols.max(1);
                     z.zone.bento_rows = z.layout.bento_rows.max(1);
                     z.zone.custom_position = true;
-                    desktop_layout::upsert_obstacle(
+                    desktop_layout::upsert_obstacle_for_page(
                         &z.obstacle_id(),
                         SurfaceKind::SpatialZone,
                         RectF::new(
@@ -2633,6 +2662,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                             z.layout.logical_w as f32,
                             z.layout.logical_h as f32,
                         ),
+                        Some(z.page_index),
                     );
                     z.present_glass();
                     if changed {
@@ -2712,6 +2742,9 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         z.layout.logical_x = resolved.x.round() as i32;
                         z.layout.logical_y = resolved.y.round() as i32;
                         z.layout.wing = ZoneWing::Free;
+                        z.docked_edges =
+                            desktop_layout::collect_seams_and_docked(resolved, &obstacles, avg_dpi)
+                                .1;
                         let fx = ((z.layout.logical_x - z.metrics.work_left) as f64)
                             / (z.dpi_x() as f64);
                         let fy = ((z.layout.logical_y - z.metrics.work_top) as f64)
@@ -2725,7 +2758,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         );
                         z.zone.free_x = Some(fx);
                         z.zone.free_y = Some(fy);
-                        desktop_layout::upsert_obstacle(
+                        desktop_layout::upsert_obstacle_for_page(
                             &z.obstacle_id(),
                             SurfaceKind::SingleTile,
                             RectF::new(
@@ -2734,6 +2767,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                                 z.layout.logical_w as f32,
                                 z.layout.logical_h as f32,
                             ),
+                            Some(z.page_index),
                         );
                         let (pad_x, pad_y) = compute_zone_fold_padding(
                             z.layout.logical_x,
@@ -2745,6 +2779,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         );
                         z.fold_pad_x = pad_x;
                         z.fold_pad_y = pad_y;
+                        z.fold_matrix_applied = false;
                         unsafe {
                             SetWindowPos(
                                 hwnd,
@@ -2832,6 +2867,8 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                 z.layout.logical_x = resolved.x.round() as i32;
                 z.layout.logical_y = resolved.y.round() as i32;
                 z.layout.wing = ZoneWing::Free;
+                z.docked_edges =
+                    desktop_layout::collect_seams_and_docked(resolved, &obstacles, avg_dpi).1;
                 z.refresh_inner_layout_in_place();
 
                 let dx = z.dpi_x() as f64;
@@ -2858,6 +2895,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                 );
                 z.fold_pad_x = pad_x;
                 z.fold_pad_y = pad_y;
+                z.fold_matrix_applied = false;
                 z.zone.free_x = Some(free_x);
                 z.zone.free_y = Some(free_y);
                 z.zone.free_w = Some(free_w);
@@ -2873,7 +2911,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                 } else {
                     SurfaceKind::SpatialZone
                 };
-                desktop_layout::upsert_obstacle(
+                desktop_layout::upsert_obstacle_for_page(
                     &z.obstacle_id(),
                     obs_kind,
                     RectF::new(
@@ -2882,6 +2920,7 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         z.layout.logical_w as f32,
                         z.layout.logical_h as f32,
                     ),
+                    Some(z.page_index),
                 );
                 unsafe {
                     SetWindowPos(
@@ -3013,6 +3052,13 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
             let edit_now = is_edit_mode();
             let ctrl_down = (key_flags & MK_CONTROL_MASK) != 0;
             let shift_down = (key_flags & MK_SHIFT_MASK) != 0;
+
+            if shift_down && !ctrl_down && !edit_now {
+                let host_hwnd = with_spatial_zone_ref(hwnd, |z| z.host_hwnd).unwrap_or(0);
+                if super::pager::handle_shift_wheel_on_desktop(delta, host_hwnd) {
+                    return 0;
+                }
+            }
 
             let current_global_icon_size = PENDING_WHEEL_ICON_SIZE
                 .with(|c| c.get())
@@ -3290,6 +3336,10 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         card_header_mode: z.zone.bento_header_mode.clone(),
                         global_show_headers: z.visual.bento_show_card_headers,
                         card_corner_radius: z.visual.bento_card_corner_radius,
+                        pages_enabled: super::pager::DesktopPagerManager::is_enabled(),
+                        page_count: super::pager::DesktopPagerManager::page_count(),
+                        current_page: z.page_index,
+                        page_names: super::pager::DesktopPagerManager::page_names(),
                     },
                 })
             })
@@ -3589,6 +3639,10 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                         reset_zone.bento_cols = 0;
                         reset_zone.bento_rows = 0;
                         reset_zone.bento_view_mode = "auto".to_string();
+                        reset_zone.free_x = None;
+                        reset_zone.free_y = None;
+                        reset_zone.free_w = None;
+                        reset_zone.free_h = None;
                         let host_hwnd = c.host_hwnd;
                         thread::spawn(move || {
                             let _guard = SPATIAL_ZONE_SAVE_LOCK.lock();
@@ -3611,6 +3665,18 @@ pub(crate) unsafe extern "system" fn spatial_zone_wnd_proc(
                     }
                     CTX_ZONE_SETTINGS => {
                         crate::ipc::open_console_tab_on_demand(0);
+                    }
+                    cmd if (CTX_MOVE_TO_PAGE_BASE
+                        ..CTX_MOVE_TO_PAGE_BASE + super::pager::MAX_DESKTOP_PAGES as u32)
+                        .contains(&cmd) =>
+                    {
+                        let target_page = (cmd - CTX_MOVE_TO_PAGE_BASE) as u8;
+                        super::pager::DesktopPagerManager::move_zone_or_tile_to_page(
+                            &c.zone.id,
+                            c.card_kind == BentoCardKind::SingleTile,
+                            target_page,
+                            c.host_hwnd,
+                        );
                     }
                     _ => {}
                 }

@@ -1,6 +1,6 @@
 {
     "schema_version":  1,
-    "updated_at_utc":  "2026-12-31T04:37:54Z",
+    "updated_at_utc":  "2026-12-31T05:57:31Z",
     "pillars":  {
                     "winrust":  {
                                     "upstream_url":  "https://github.com/HuhDept/WinRust.git",
@@ -26,10 +26,11 @@
                                    },
                     "deskpilot":  {
                                       "upstream_url":  "https://github.com/zx1417645584-afk/DeskPilot.git",
+                                      "source_of_truth":  "monorepo (pillars/deskpilot)",
                                       "branch":  "main",
-                                      "commit_sha":  "5bd13e7c39c4e2dc7401e0aeb221eebfddda9ff1",
+                                      "commit_sha":  "f16104757b2ce89767212afd4809b816ea8b286e",
                                       "license":  "MIT OR Apache-2.0",
-                                      "synced_at_utc":  "2026-12-31T04:37:54Z"
+                                      "synced_at_utc":  "2026-12-31T05:57:31Z"
                                   }
                 }
 }
